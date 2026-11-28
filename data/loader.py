@@ -21,12 +21,23 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import os
-from typing import Dict
+from typing import Dict, Optional
 import pandas as pd
-from configs.config import Config, CFG
 from utils.logging_utils import get_logger
 
 logger = get_logger(__name__)
+
+CHARTEVENTS_ITEMIDS = {
+    "heart_rate": 220045, "sbp": 220179, "dbp": 220180, "map": 220052,
+    "resp_rate": 220210, "spo2": 220277, "temperature": 223761,
+    "gcs_total": 223900, "fio2": 223835, "glucose": 220621,
+}
+
+LABEVENTS_ITEMIDS = {
+    "pao2": 50821, "paco2": 50818, "ph": 50820, "lactate": 50813,
+    "creatinine": 50912, "bilirubin": 50885, "platelet": 51265,
+    "wbc": 51301, "hemoglobin": 51222, "urine_out": 51108,
+}
 
 # Persistent cache directory — survives --fresh runs
 _CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
@@ -61,7 +72,7 @@ def _query(client, name: str, sql: str) -> pd.DataFrame:
     return df
 
 
-def load_mimic_tables(cfg: Config = CFG) -> Dict[str, pd.DataFrame]:
+def load_mimic_tables(gcp_project: Optional[str] = None) -> Dict[str, pd.DataFrame]:
     """
     Extracts high-dimensional multimodal source tables from BigQuery.
     Tables are cached to data/cache/*.parquet after the first download.
@@ -71,8 +82,9 @@ def load_mimic_tables(cfg: Config = CFG) -> Dict[str, pd.DataFrame]:
     """
     from google.cloud import bigquery
 
-    client = bigquery.Client(project=cfg.gcp_project)
-    logger.info(f"BigQuery client ready — project: {cfg.gcp_project}")
+    project = gcp_project or os.getenv("GCP_PROJECT", "your-gcp-project-id")
+    client = bigquery.Client(project=project)
+    logger.info(f"BigQuery client ready — project: {project}")
     logger.info(f"Cache directory: {_CACHE_DIR}")
 
     tables: Dict[str, pd.DataFrame] = {}
@@ -97,14 +109,14 @@ def load_mimic_tables(cfg: Config = CFG) -> Dict[str, pd.DataFrame]:
         FROM `physionet-data.mimiciv_2_2_hosp.diagnoses_icd`
     """)
 
-    ce_ids = ", ".join(str(v) for v in cfg.chartevents_itemids.values())
+    ce_ids = ", ".join(str(v) for v in CHARTEVENTS_ITEMIDS.values())
     tables["chartevents"] = _query(client, "chartevents", f"""
         SELECT stay_id, charttime, itemid, valuenum
         FROM `physionet-data.mimiciv_2_2_icu.chartevents`
         WHERE itemid IN ({ce_ids}) AND valuenum IS NOT NULL
     """)
 
-    le_ids = ", ".join(str(v) for v in cfg.labevents_itemids.values())
+    le_ids = ", ".join(str(v) for v in LABEVENTS_ITEMIDS.values())
     tables["labevents"] = _query(client, "labevents_raw", f"""
         SELECT hadm_id, charttime, itemid, valuenum
         FROM `physionet-data.mimiciv_2_2_hosp.labevents`

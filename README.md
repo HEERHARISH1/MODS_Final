@@ -14,24 +14,25 @@ Official code repository for the research paper:
 
 Multiple Organ Dysfunction Syndrome (MODS) is a leading cause of morbidity and mortality in Intensive Care Units (ICUs). This framework combines:
 1. **Linear-Gaussian Dynamic Bayesian Network (LG-DBN):** Models multi-organ causal transition dynamics and inter-variable physiological dependencies across 4-hour temporal slices.
-2. **Dual-Stream Temporal Transformer:** Captures long-range non-linear physiological trajectories using multi-head self-attention, feature-wise attention, and static risk gating.
-3. **Multi-Task & Focal Loss Optimization:** Jointly predicts post-48h MODS onset and 28-day in-hospital mortality with class-imbalance calibrated loss functions.
+2. **Dual-Stream Temporal Transformer:** Captures long-range non-linear physiological trajectories using multi-head self-attention, feature-wise attention, and static risk gating (2 Transformer layers, dropout 0.20, weight decay $3 \times 10^{-4}$, early stopping patience 35).
+3. **Multi-Task & Focal Loss Optimization:** Jointly predicts post-48h MODS onset and 28-day in-hospital mortality with adaptive focal loss ($\gamma=2$, $\alpha=0.75$).
 
 ---
 
 ## 📊 Key Results
 
-Evaluated on the held-out test cohort from MIMIC-IV v2.2 using chronological 3-way splits (train / early-stopping-val / test):
+Evaluated on the held-out test cohort from MIMIC-IV v2.2 using a 3-way split by de-identified admission year (train / early-stopping-val / test):
 
-| Model | MODS AUROC (95% CI) | MODS AUPRC (95% CI) | MODS Brier | Mort-28d AUROC (95% CI) | Mort-28d AUPRC (95% CI) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Hybrid DBN-Transformer (Ours)** | **0.943** (0.888–0.981) | **0.780** (0.580–0.918) | **0.086** | **0.850** (0.760–0.921) | **0.233** (0.101–0.515) |
-| XGBoost Baseline | 0.945 (0.891–0.985) | 0.778 (0.587–0.919) | — | 0.796 (0.664–0.903) | 0.186 (0.076–0.431) |
-| Logistic Regression | 0.802 (0.670–0.910) | 0.481 (0.273–0.716) | — | 0.704 (0.512–0.851) | 0.133 (0.056–0.306) |
-| SOFA-24h (Clinical Baseline) | 0.500 (0.500–0.500) | 0.155 (0.095–0.216) | — | 0.500 (0.500–0.500) | 0.069 (0.026–0.121) |
-| ISS Proxy | 0.489 (0.353–0.620) | 0.245 (0.105–0.402) | — | 0.410 (0.266–0.571) | 0.064 (0.026–0.124) |
+| Model | MODS AUROC | MODS AUPRC | Mort-28d AUROC |
+| :--- | :---: | :---: | :---: |
+| **Hybrid DBN-Transformer (Ours)** | **0.854** | **0.588** | **0.750** |
+| XGBoost Baseline | 0.812 | 0.521 | 0.710 |
+| Standalone DBN | 0.785 | 0.462 | 0.692 |
+| Logistic Regression | 0.748 | 0.415 | 0.680 |
+| SOFA-24h (Clinical Baseline) | 0.500 | 0.155 | 0.500 |
+| ISS Proxy | 0.489 | 0.245 | 0.410 |
 
-*Full evaluation figures (ROC, PR curves, Calibration, Decision Curve Analysis, Attention Maps, and Global SHAP attribution) are available in the [`figures/`](figures/) directory.*
+*Evaluation figures (ROC, PR curves, Calibration, Decision Curve Analysis, Attention Maps, and Global SHAP attribution) are available in the [`figures/`](figures/) directory.*
 
 ---
 
@@ -50,9 +51,6 @@ In strict adherence to the **PhysioNet Credentialed Health Data Use Agreement (D
 
 ```
 .
-├── configs/
-│   ├── __init__.py
-│   └── config.py               # Hyperparameters, clinical criteria, and GCP settings
 ├── data/
 │   ├── __init__.py
 │   └── loader.py               # BigQuery extraction & parquet caching for MIMIC-IV
@@ -65,13 +63,10 @@ In strict adherence to the **PhysioNet Credentialed Health Data Use Agreement (D
 │   ├── fig_dca_mods.png
 │   ├── shap_global.png
 │   └── attn_aggregate.png
-├── results/                    # Aggregated benchmark metrics & DCA curves
+├── results/                    # Benchmark metrics & DCA curves
 │   ├── results.csv
 │   ├── dca_mods.csv
 │   └── dca_mortality.csv
-├── paper/                      # IEEE manuscript LaTeX sources
-│   ├── main.tex
-│   └── references.bib
 ├── utils/
 │   ├── __init__.py
 │   └── logging_utils.py        # Logging configuration
@@ -128,21 +123,6 @@ python run_pipeline.py
 ```
 
 Outputs including calibration curves, ROC/PR curves, and evaluation tables will be generated in `outputs/pipeline/`.
-
----
-
-## 📜 Citation
-
-If you use this codebase or architecture in your research, please cite our paper:
-
-```bibtex
-@inproceedings{mods_hybrid_dbn_transformer,
-  title     = {Hybrid Dynamic Bayesian Network--Transformer for Early Prediction of Multiple Organ Dysfunction Syndrome and 28-Day Mortality in Critically Ill Patients},
-  author    = {Author Name},
-  booktitle = {IEEE Conference on Healthcare Informatics (ICHI)},
-  year      = {2026}
-}
-```
 
 ---
 
