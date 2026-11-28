@@ -1,0 +1,25 @@
+% ============================================================
+%  FILE: related_work.tex
+%  USAGE: \input{related_work} in your main .tex file
+%  SECTION II — RELATED WORK
+% ============================================================
+
+\section{Related Work}
+
+\subsection{Clinical Scoring Systems for ICU Risk Stratification}
+Traditional ICU risk stratification relies on severity-of-illness scores computed from static physiological snapshots. The Sequential Organ Failure Assessment (SOFA) score, introduced by Vincent et al.~\cite{vincent1996sofa}, remains the gold standard for quantifying organ dysfunction across six physiological systems and forms the basis of MODS labelling in this work. Le Gall et al.~\cite{legall1993saps2} proposed the Simplified Acute Physiology Score II (SAPS-II) as a single-number mortality predictor computed at ICU admission; while widely adopted, its single-timepoint design cannot capture the trajectory of organ failure. Zimmerman et al.~\cite{zimmerman2006apache4} extended the original APACHE framework using logistic regression on Day-1 vitals. These rule-based scores are fundamentally limited by their inability to model temporal dependencies between organ systems—a gap our Hybrid DBN-Transformer directly addresses.
+
+\subsection{Multiple Organ Dysfunction Syndrome: Definition and Prediction}
+MODS—the progressive failure of two or more organ systems following initial insult—was formally characterised by Marshall et al.~\cite{marshall1995mods} and has since been identified as the leading cause of ICU mortality in non-coronary patients. Baker et al.~\cite{baker1974iss} defined the Injury Severity Score (ISS) for anatomical trauma grading, used here as a proxy benchmark. Despite clinical importance, early ML-based MODS prediction remains underdeveloped; the majority of existing work focuses on sepsis-associated organ failure rather than the broader MODS phenotype~\cite{seymour2019sepsis}.
+
+\subsection{Machine Learning for ICU Outcome Prediction}
+The release of MIMIC-IV by Johnson et al.~\cite{johnson2023mimic4} catalysed reproducible research on ICU outcome prediction. Harutyunyan et al.~\cite{harutyunyan2019multitask} published benchmarks on MIMIC-III demonstrating that LSTM-based models outperform logistic regression on in-hospital mortality and length-of-stay. Che et al.~\cite{che2018grud} proposed GRU-D, a recurrent architecture with a learnable decay mechanism for missing values in multivariate clinical time series. Gradient boosting models have demonstrated strong performance on static EHR classification~\cite{chen2016xgboost}, but lack temporal interpretability and produce poorly calibrated probabilities~\cite{niculescu2005calibration}.
+
+\subsection{Transformer Architectures for Clinical EHR Data}
+Since Vaswani et al.~\cite{vaswani2017attention} introduced the self-attention mechanism, numerous adaptations for clinical data have emerged. Li et al.~\cite{li2022hibehrt} proposed Hi-BEHRT, a hierarchical Transformer for clinical event prediction on structured EHR, demonstrating that attention over temporal visits outperforms visit-level aggregation. Rasmy et al.~\cite{rasmy2021medbert} developed Med-BERT, a BERT-style pre-trained model on large-scale structured EHR records for disease prediction. Shang et al.~\cite{shang2019pretrain} augmented Transformers with graph-based medication relationships, demonstrating that combining structured domain knowledge with learned attention improves prediction in sparse clinical data.
+
+\subsection{Dynamic Bayesian Networks for Clinical Temporal Modelling}
+Dynamic Bayesian Networks (DBNs), formalised by Murphy~\cite{murphy2002dbn}, extend static Bayesian networks to model probabilistic dependencies across time slices. Ghassemi et al.~\cite{ghassemi2014dbn} applied DBNs to severity-of-illness assessment in ICU, showing that temporal probabilistic graphical models capture organ system interactions that static models miss. Combi et al.~\cite{combi2017temporal} demonstrated improved structure learning with domain-constrained edge pruning—consistent with our MI-threshold-based sparsity enforcement.
+
+\subsection{Class Imbalance, Calibration, and Clinical Decision Support}
+Class imbalance is pervasive in ICU outcome prediction. Chawla et al.~\cite{chawla2002smote} introduced SMOTE, generating synthetic minority-class samples by interpolating between nearest neighbours. We extend this with BorderlineSMOTE~\cite{han2005borderline}, which focuses synthetic generation near the decision boundary to directly improve precision. Model calibration is critical for clinical decision support; we apply temperature scaling~\cite{guo2017calibration} and isotonic regression~\cite{zadrozny2002isotonic} validated via Decision Curve Analysis (DCA)~\cite{vickers2006dca}.

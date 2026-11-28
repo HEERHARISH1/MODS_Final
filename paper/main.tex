@@ -1,0 +1,103 @@
+% ============================================================
+%  main.tex  —  Hybrid DBN-Transformer Paper (IEEE Format)
+%  Compile order:
+%    1. pdflatex main
+%    2. bibtex main
+%    3. pdflatex main
+%    4. pdflatex main
+% ============================================================
+
+\documentclass[conference]{IEEEtran}
+
+% ── Packages ────────────────────────────────────────────────
+\usepackage{graphicx}       % \includegraphics
+\usepackage{subfig}         % \subfloat (2-per-row figures)
+\usepackage{booktabs}       % \toprule, \midrule, \bottomrule
+\usepackage{multirow}       % \multirow in tables
+\usepackage{cite}           % IEEE citation style [1], [2,3]
+\usepackage{amsmath}
+\usepackage{hyperref}       % clickable DOI links (optional)
+
+\graphicspath{{figures/}}   % all PNGs are in Research_Paper/figures/
+
+% ── Title ───────────────────────────────────────────────────
+\title{Hybrid Dynamic Bayesian Network--Transformer for Early Prediction
+       of Multiple Organ Dysfunction Syndrome and 28-Day Mortality
+       in Critically Ill Patients}
+
+\author{
+  \IEEEauthorblockN{Author Name}
+  \IEEEauthorblockA{Department of Computer Science\\
+  University Name, City, Country\\
+  email@university.edu}
+}
+
+% ============================================================
+\begin{document}
+\maketitle
+
+% ── Abstract ────────────────────────────────────────────────
+\begin{abstract}
+Early prediction of Multiple Organ Dysfunction Syndrome (MODS) and
+28-day in-hospital mortality in ICU patients is critical for timely
+clinical intervention. We propose a hybrid Dynamic Bayesian
+Network--Transformer (DBN-Transformer) architecture that jointly
+captures causal organ dependency structure (via DBN) and temporal
+physiological trajectories (via multi-head self-attention).
+Evaluated on MIMIC-IV, the model achieves AUROC of 0.943
+(95\% CI: 0.888--0.981) for MODS and 0.850 for mortality,
+outperforming XGBoost, logistic regression, SOFA-Day1, and
+standalone DBN baselines while providing clinically interpretable
+attention maps and well-calibrated probabilities (Brier = 0.086).
+\end{abstract}
+
+\begin{IEEEkeywords}
+Multiple Organ Dysfunction Syndrome, ICU mortality prediction,
+Dynamic Bayesian Network, Transformer, MIMIC-IV, clinical decision support
+\end{IEEEkeywords}
+
+% ── Section I: Introduction ─────────────────────────────────
+\section{Introduction}
+Multiple Organ Dysfunction Syndrome (MODS) remains the leading cause
+of ICU mortality in non-coronary critically ill patients, yet
+existing early-warning tools rely on static severity scores that
+cannot capture the temporal progression of organ failure.
+This paper presents a hybrid architecture combining Dynamic Bayesian
+Networks for causal structure learning with a Transformer encoder
+for temporal representation learning, enabling joint prediction of
+MODS onset and 28-day mortality from the first 48 hours of ICU data.
+
+% ── Section II: Related Work ────────────────────────────────
+\input{related_work}
+
+% ── Section III: Methodology (add your method section here) ─
+\section{Methodology}
+% \input{methodology}   % uncomment when ready
+
+% ── Section IV: Experimental Setup (add here) ───────────────
+\section{Experimental Setup}
+% \input{experiments}   % uncomment when ready
+
+% ── Section V: Results ──────────────────────────────────────
+\input{results_section}
+
+% ── Section VI: Discussion ──────────────────────────────────
+\input{discussion}
+
+% ── Section VII: Limitations ────────────────────────────────
+\input{limitations}
+
+% ── Section VIII: Conclusion ────────────────────────────────
+\section{Conclusion}
+This work demonstrates that a hybrid DBN-Transformer architecture
+can achieve strong discrimination and calibration for both MODS and
+mortality prediction in ICU patients, while providing temporal
+interpretability via attention maps and causal transparency via the
+DBN structure. Future work will validate on external cohorts and
+incorporate real-time streaming inference.
+
+% ── References ──────────────────────────────────────────────
+\bibliographystyle{IEEEtran}
+\bibliography{references}      % links to references.bib
+
+\end{document}

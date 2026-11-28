@@ -1,0 +1,45 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Virtual Environments
+env/
+venv/
+.venv/
+ENV/
+env.bak/
+venv.bak/
+
+# Data & Patient Identifiers (Strictly Excluded - PhysioNet DUA & HIPAA)
+data/cache/
+*.parquet
+*.csv.gz
+*.zip
+*.tar.gz
+outputs/
+test_predictions.csv
+val_predictions.csv
+*_predictions.csv
+*stay_id*
+shap_values.csv
+attention_weights.csv
+data/raw/
+
+# Model Checkpoints & Large Binaries
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.pkl
+
+# Logs & OS artifacts
+logs/
+*.log
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.ipynb_checkpoints/

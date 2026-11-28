@@ -1,0 +1,3288 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+================================================================================
+pipeline.py  |  Enhanced Hybrid DBN-Transformer for MODS Prediction
+================================================================================
+
+This version retains the original Linear-Gaussian Dynamic Bayesian Network
+but adds feature‑wise attention, a simplified static encoder, data augmentation,
+a deeper Transformer, and tuned focal loss. All evaluation protocols remain
+identical to the original pipeline.
+================================================================================
+"""
+
+import os, sys, json, logging, warnings
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple, Any
+from datetime import datetime
+
+import numpy as np
+import pandas as pd
+import pyarrow.parquet as pq
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
+
+from sklearn.linear_model import LassoCV, LinearRegression, LogisticRegression
+from sklearn.metrics import (
+    roc_auc_score, average_precision_score, brier_score_loss,
+    roc_curve, precision_recall_curve, mutual_info_score,
+)
+from sklearn.preprocessing import KBinsDiscretizer
+from sklearn.calibration import calibration_curve
+from sklearn.experimental import enable_iterative_imputer
+from sklearn.impute import IterativeImputer
+from sklearn.neighbors import KNeighborsRegressor
+
+try:
+    from xgboost import XGBClassifier
+    HAS_XGB = True
+except ImportError:
+    HAS_XGB = False
+
+try:
+    import shap
+    HAS_SHAP = True
+except ImportError:
+    HAS_SHAP = False
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+import matplotlib.ticker as mticker
+import seaborn as sns
+from scipy.stats import gaussian_kde
+from scipy.interpolate import interp1d
+from scipy.signal import savgol_filter
+
+warnings.filterwarnings("ignore")
+
+# =============================================================================
+# 0.  CONSTANTS & GLOBAL STYLE
+# =============================================================================
+PALETTE = {
+    "Hybrid": "#1F4E79",
+    "XGBoost": "#2E74B5",
+    "Logistic_Regression": "#6DBFA7",
+    "Standalone_DBN_risk": "#F4A261",
+    "Baseline_SOFA_24h": "#E05C5C",
+    "Baseline_SAPS2_proxy": "#C8A2C8",
+    "Baseline_ISS_proxy": "#888888",
+    "treat_all": "#AAAAAA",
+    "Full_Model": "#1F4E79",
+    "No_DBN": "#E05C5C",
+    "No_Static": "#F4A261",
+    "No_MultiTask": "#6DBFA7",
+    "No_Gate": "#C8A2C8",
+}
+
+LABELS = {
+    "Hybrid": "Hybrid DBN-Transformer (ours)",
+    "XGBoost": "XGBoost baseline",
+    "Logistic_Regression": "Logistic Regression",
+    "Standalone_DBN_risk": "Standalone DBN residual risk",
+    "Baseline_SOFA_24h": "SOFA-24h",
+    "Baseline_SAPS2_proxy": "SAPS-II proxy",
+    "Baseline_ISS_proxy": "ISS",
+    "Full_Model": "Full Hybrid Model",
+    "No_DBN": "Without DBN Stream",
+    "No_Static": "Without Static Features",
+    "No_MultiTask": "Single-Task (MODS only)",
+    "No_Gate": "Without Feature Gating",
+}
+
+sns.set_style("whitegrid")
+sns.set_context("paper", font_scale=1.1)
+plt.rcParams.update({
+    "font.family": "serif",
+    "font.serif": ["Times New Roman", "DejaVu Serif"],
+    "mathtext.fontset": "stix",
+    "axes.titlesize": 13,
+    "axes.labelsize": 12,
+    "legend.fontsize": 8,
+    "figure.dpi": 150,
+    "savefig.dpi": 300,
+    "savefig.bbox": "tight",
+    "savefig.pad_inches": 0.05,
+})
+
+
+# =============================================================================
+# 1.  LOGGING SETUP
+# =============================================================================
+def setup_logging(output_dir: Path) -> logging.Logger:
+    """Configure dual-stream logging to console and rotating file."""
+    log_dir = output_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_file = log_dir / f"run_{timestamp}.log"
+
+    logger = logging.getLogger("MODS_Pipeline")
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setLevel(logging.INFO)
+    console_format = logging.Formatter(
+        "%(asctime)s | %(levelname)-8s | %(message)s",
+        datefmt="%H:%M:%S"
+    )
+    console_handler.setFormatter(console_format)
+    logger.addHandler(console_handler)
+
+    file_handler = logging.FileHandler(log_file, mode="w", encoding="utf-8")
+    file_handler.setLevel(logging.DEBUG)
+    file_format = logging.Formatter(
+        "%(asctime)s | %(levelname)-8s | %(name)s:%(funcName)s:%(lineno)d | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S"
+    )
+    file_handler.setFormatter(file_format)
+    logger.addHandler(file_handler)
+
+    logger.info(f"Logging initialized. Log file: {log_file}")
+    return logger
+
+
+# =============================================================================
+# 2.  CONFIGURATION
+# =============================================================================
+@dataclass
+class PipelineConfig:
+    """Central configuration container for the hybrid prediction pipeline."""
+
+    # ---- Paths ----
+    cache_dir: str = field(
+        default_factory=lambda: os.getenv(
+            "CACHE_DIR",
+            str(Path(__file__).resolve().parent.parent / "data" / "cache"),
+        )
+    )
+    output_dir: str = field(
+        default_factory=lambda: os.getenv(
+            "OUTPUT_DIR",
+            str(Path(__file__).resolve().parent.parent / "outputs" / "pipeline"),
+        )
+    )
+
+    # ---- Chronological three-way split fractions ----
+    train_frac: float = 0.70
+    stopval_frac: float = 0.15
+    # test_frac is implied: 1 - train_frac - stopval_frac
+
+    # ---- Cohort selection criteria ----
+    min_age: int = 18
+    min_iss: int = 9
+    min_icu_hours: int = 24
+    obs_hours: int = 48
+    slice_hours: int = 4
+    n_slices: int = 12  # obs_hours / slice_hours
+
+    # ---- Physiological variable names (20 total) ----
+    vital_names: List[str] = field(default_factory=lambda: [
+        "heart_rate", "sbp", "dbp", "map", "resp_rate",
+        "spo2", "temperature", "gcs_total", "fio2", "glucose",
+    ])
+    lab_names: List[str] = field(default_factory=lambda: [
+        "pao2", "paco2", "ph", "lactate", "creatinine",
+        "bilirubin", "platelet", "wbc", "hemoglobin", "urine_out",
+    ])
+    intervention_names: List[str] = field(default_factory=lambda: [
+        "mechanical_ventilation", "vasopressor", "renal_replacement",
+    ])
+
+    # ---- Static feature names (11 total) ----
+    static_base: List[str] = field(default_factory=lambda: [
+        "age", "icu_los_h", "iss_proxy", "sex", "chest_ais_max",
+    ])
+    static_ext: List[str] = field(default_factory=lambda: [
+        "weight_median", "saps2_proxy", "vasopressor_first24h",
+        "mechvent_first24h", "invasive_line_first24h", "platelet_min_first24h",
+    ])
+
+    # ---- Model architecture ----
+    d_model: int = 64
+    n_heads: int = 4
+    n_layers: int = 3                     # increased depth
+    d_ff: int = 128
+    dropout: float = 0.25                 # higher dropout
+    static_hidden: List[int] = field(default_factory=lambda: [32])  # simplified to one layer
+
+    # ---- Training hyperparameters ----
+    seed: int = 42
+    batch_size: int = 32
+    max_epochs: int = 150
+    lr_max: float = 5e-4
+    weight_decay: float = 5e-4           # stronger regularisation
+    early_stop_patience: int = 40
+    early_stop_delta: float = 0.002
+
+    # ---- Focal loss parameters (tuned) ----
+    focal_gamma_mods: float = 1.5
+    focal_alpha_mods: float = 0.8
+    # Multi-task disabled by default
+    use_multi_task: bool = False
+
+    # ---- Data augmentation ----
+    aug_mask_prob: float = 0.15           # probability to mask a time slice
+    aug_feat_mask_prob: float = 0.1       # probability to mask a feature in a slice
+    aug_mixup_alpha: float = 0.2          # mixup parameter
+
+    # ---- DBN configuration (unchanged) ----
+    dbn_max_nmae: float = 0.40
+    dbn_mi_threshold: float = 0.02
+    dbn_lasso_alphas: int = 30
+    dbn_lasso_cv: int = 5
+
+    # ---- MICE imputation ----
+    mice_max_iter: int = 10
+    mice_n_neighbors: int = 5
+
+    # ---- Evaluation ----
+    n_bootstrap: int = 1000
+    shap_background_samples: int = 80
+    shap_explain_samples: int = 40
+    integrated_grad_steps: int = 50
+
+    # ---- Ensemble configuration ----
+    n_ensemble_main: int = 5
+    n_ensemble_ablation: int = 3
+
+    # ---- Device ----
+    device: str = "cuda" if torch.cuda.is_available() else "cpu"
+
+    @property
+    def test_frac(self) -> float:
+        return max(0.0, 1.0 - self.train_frac - self.stopval_frac)
+
+    @property
+    def phys_names(self) -> List[str]:
+        return self.vital_names + self.lab_names
+
+    @property
+    def static_names(self) -> List[str]:
+        return self.static_base + self.static_ext
+
+    @property
+    def n_phys(self) -> int:
+        return len(self.phys_names)
+
+    @property
+    def n_interv(self) -> int:
+        return len(self.intervention_names)
+
+    @property
+    def n_static(self) -> int:
+        return len(self.static_names)
+
+    @property
+    def raw_feature_dim(self) -> int:
+        """5 * n_phys (raw, missing, roc, min, max) + n_interv."""
+        return 5 * self.n_phys + self.n_interv
+
+
+# =============================================================================
+# 3.  DATA LOADER & COHORT CONSTRUCTION (unchanged)
+# =============================================================================
+class MIMICDataLoader:
+    """... (identical to the original pipeline) ..."""
+    def __init__(self, cfg: PipelineConfig, logger: logging.Logger):
+        self.cfg = cfg
+        self.log = logger
+        self._validate_cache()
+
+    def _validate_cache(self) -> None:
+        """Verify that all required parquet files exist in the cache directory."""
+        required_tables = [
+            "admissions", "patients", "icustays", "chartevents",
+            "labevents", "diagnoses", "procedureevents", "inputevents",
+        ]
+        missing = [
+            f"{t}.parquet" for t in required_tables
+            if not Path(self.cfg.cache_dir, f"{t}.parquet").exists()
+        ]
+        if missing:
+            raise FileNotFoundError(
+                f"Missing cache files: {missing}. "
+                f"Please run the data preparation script first."
+            )
+
+    def _safe_read(self, stem: str) -> pd.DataFrame:
+        """
+        Read a parquet file with fallback handling for schema metadata.
+
+        Some parquet files written by older versions of pyarrow may have
+        incorrect pandas metadata. This method attempts a direct read first,
+        then falls back to schema-metadata repair.
+        """
+        path = Path(self.cfg.cache_dir, f"{stem}.parquet")
+        try:
+            df = pd.read_parquet(str(path))
+            self.log.debug(f"  Loaded {stem}: {len(df):,} rows")
+            return df
+        except Exception:
+            table = pq.read_table(str(path))
+            meta = table.schema.metadata or {}
+            if b"pandas" in meta:
+                pm = json.loads(meta[b"pandas"])
+                for col_meta in pm.get("columns", []):
+                    numpy_type = col_meta.get("numpy_type", "")
+                    if numpy_type in ("dbdate", "dbtime", "dbnumeric"):
+                        col_meta["pandas_type"] = "unicode"
+                        col_meta["numpy_type"] = "object"
+                meta = dict(meta)
+                meta[b"pandas"] = json.dumps(pm).encode()
+                table = table.replace_schema_metadata(meta)
+            df = table.to_pandas()
+            self.log.debug(f"  Loaded (repaired) {stem}: {len(df):,} rows")
+            return df
+
+    def load_all(self) -> Dict[str, pd.DataFrame]:
+        """Load all required MIMIC-IV tables from the parquet cache."""
+        self.log.info("Loading MIMIC-IV parquet cache...")
+        tables = {
+            "admissions": self._safe_read("admissions"),
+            "patients": self._safe_read("patients"),
+            "icustays": self._safe_read("icustays"),
+            "chartevents": self._safe_read("chartevents"),
+            "labevents": self._safe_read("labevents"),
+            "diagnoses": self._safe_read("diagnoses"),
+            "procedureevents": self._safe_read("procedureevents"),
+            "inputevents": self._safe_read("inputevents"),
+        }
+
+        # Harmonise ID column types across all tables
+        id_columns = ["stay_id", "subject_id", "hadm_id"]
+        for df in tables.values():
+            for col in id_columns:
+                if col in df.columns:
+                    df[col] = df[col].astype(int)
+
+        self.log.info(
+            f"Loaded {len(tables)} tables. "
+            f"Total ICU stays: {len(tables['icustays']):,}"
+        )
+        return tables
+
+    def build_cohort(self, tables: Dict[str, pd.DataFrame]) -> pd.DataFrame:
+        """... (identical to original) ..."""
+        self.log.info("Building trauma cohort...")
+        adm = tables["admissions"]
+        pat = tables["patients"]
+        icu = tables["icustays"]
+        diag = tables["diagnoses"]
+
+        # Select first ICU stay per patient
+        first_icu = (
+            icu.sort_values(["subject_id", "intime"])
+            .groupby("subject_id", as_index=False)
+            .first()
+        )
+
+        # Merge with patient and admission data
+        cohort = (
+            first_icu
+            .merge(
+                pat[["subject_id", "anchor_age", "anchor_year", "gender"]],
+                on="subject_id",
+                how="left"
+            )
+            .merge(
+                adm[["hadm_id", "admittime", "dischtime", "deathtime", "hospital_expire_flag"]],
+                on="hadm_id",
+                how="left"
+            )
+        )
+        self.log.info(f"  Raw first-ICU-stay cohort: {len(cohort):,}")
+
+        # Parse timestamps
+        for col in ["intime", "outtime", "admittime", "deathtime"]:
+            cohort[col] = pd.to_datetime(cohort[col], errors="coerce")
+
+        # Age filter
+        cohort = cohort[cohort["anchor_age"] >= self.cfg.min_age].copy()
+        self.log.info(f"  After age >= {self.cfg.min_age}: {len(cohort):,}")
+
+        # ICU length of stay (capped at observation window)
+        full_los_hours = (
+            (cohort["outtime"] - cohort["intime"]).dt.total_seconds() / 3600.0
+        )
+        cohort["icu_los_h"] = np.minimum(float(self.cfg.obs_hours), full_los_hours)
+        cohort = cohort[cohort["icu_los_h"] >= self.cfg.min_icu_hours].copy()
+        self.log.info(f"  After ICU LOS >= {self.cfg.min_icu_hours}h: {len(cohort):,}")
+
+        # Derived demographic columns
+        cohort["age"] = cohort["anchor_age"].astype(int)
+        cohort["sex"] = (cohort["gender"] == "M").astype(int)
+        cohort["split_year"] = cohort["intime"].dt.year.astype(int)
+
+        # Compute ISS proxy from ICD-10 diagnosis codes
+        iss_df = self._compute_iss_proxy(diag)
+        cohort = cohort.merge(iss_df, on="hadm_id", how="left")
+        cohort["iss_proxy"] = cohort["iss_proxy"].fillna(0).astype(int)
+        cohort["chest_ais_max"] = cohort["chest_ais_max"].fillna(0).astype(int)
+
+        # ISS filter
+        cohort = cohort[cohort["iss_proxy"] >= self.cfg.min_iss].copy()
+        self.log.info(
+            f"  After ISS proxy >= {self.cfg.min_iss} "
+            f"(>=2 injured regions): {len(cohort):,}"
+        )
+
+        # 28-day mortality label
+        cohort["mortality_28d"] = cohort["hospital_expire_flag"].fillna(0).astype(int)
+        died_within_28d = (
+            cohort["deathtime"].notna()
+            & ((cohort["deathtime"] - cohort["admittime"]).dt.days <= 28)
+        )
+        cohort.loc[died_within_28d, "mortality_28d"] = 1
+
+        cohort = cohort.reset_index(drop=True)
+        self.log.info(
+            f"  Cohort after ISS filter (before day-1 MODS exclusion): "
+            f"{len(cohort):,} patients"
+        )
+        return cohort
+
+    @staticmethod
+    def _compute_iss_proxy(diag: pd.DataFrame) -> pd.DataFrame:
+        """... (identical to original) ..."""
+        def _injury_regions(codes: pd.Series) -> int:
+            """Count distinct anatomical regions from ICD-10 codes."""
+            regions = set()
+            for code in codes:
+                code = str(code).upper().strip()
+                if code.startswith("S0"):
+                    regions.add("head")
+                elif code.startswith("S1"):
+                    regions.add("neck")
+                elif code.startswith("S2"):
+                    regions.add("thorax")
+                elif code.startswith("S3"):
+                    regions.add("abdomen")
+                elif code.startswith(("S4", "S5", "S6")):
+                    regions.add("upper_limb")
+                elif code.startswith(("S7", "S8", "S9")):
+                    regions.add("lower_limb")
+                elif code.startswith("T"):
+                    regions.add("external")
+            return len(regions)
+
+        def _has_chest_injury(codes: pd.Series) -> int:
+            """Return 1 if any code indicates thoracic injury."""
+            return int(any(str(c).upper().startswith("S2") for c in codes))
+
+        iss_df = (
+            diag.groupby("hadm_id")["icd_code"]
+            .agg(
+                iss_proxy=lambda x: _injury_regions(x) * 5,
+                chest_ais_max=_has_chest_injury,
+            )
+            .reset_index()
+        )
+        return iss_df
+
+
+# =============================================================================
+# 4.  FEATURE ENGINEERING (with MICE fix, identical to original)
+# =============================================================================
+class FeatureEngineer:
+    """... (identical to original, includes MICE fix) ..."""
+    def __init__(self, cfg: PipelineConfig, logger: logging.Logger):
+        self.cfg = cfg
+        self.log = logger
+        self.fitted = False
+
+        # Statistics fit on training data
+        self.train_medians: Dict[str, Dict[int, float]] = {}
+        self.train_mean: Optional[np.ndarray] = None
+        self.train_std: Optional[np.ndarray] = None
+        self.static_mean: Optional[np.ndarray] = None
+        self.static_std: Optional[np.ndarray] = None
+
+        # MICE imputer (fit on training set only)
+        self.mice_imputer: Optional[IterativeImputer] = None
+        self.mice_valid_cols = None
+
+        # Item ID to variable name mappings
+        self._chart_id_map = {
+            220045: "heart_rate", 220179: "sbp", 220180: "dbp",
+            220052: "map", 220210: "resp_rate", 220277: "spo2",
+            223761: "temperature", 223900: "gcs_total", 223835: "fio2",
+            220621: "glucose",
+        }
+        self._lab_id_map = {
+            50821: "pao2", 50818: "paco2", 50820: "ph",
+            50813: "lactate", 50912: "creatinine", 50885: "bilirubin",
+            51265: "platelet", 51301: "wbc", 51222: "hemoglobin",
+            51108: "urine_out",
+        }
+        self._id_to_var = {**self._chart_id_map, **self._lab_id_map}
+
+    # -------------------------------------------------------------------------
+    # 4.1  Time-sliced event extraction
+    # -------------------------------------------------------------------------
+    def build_events(
+        self, tables: Dict[str, pd.DataFrame], cohort: pd.DataFrame
+    ) -> pd.DataFrame:
+        """... (identical to original) ..."""
+        self.log.info("Building sliced event tensor...")
+        ce = tables["chartevents"]
+        le = tables["labevents"]
+        icu = tables["icustays"]
+
+        valid_stay_ids = set(cohort["stay_id"].astype(int))
+        icu_ref = icu[["stay_id", "intime"]].copy()
+        icu_ref["intime"] = pd.to_datetime(icu_ref["intime"])
+
+        def _process_events(
+            df: pd.DataFrame, source_name: str
+        ) -> pd.DataFrame:
+            """Extract, align, and slice events from a single source table."""
+            sub = df[df["stay_id"].isin(valid_stay_ids)].copy()
+            if len(sub) == 0:
+                return pd.DataFrame(
+                    columns=["stay_id", "charttime", "intime",
+                             "hours_in", "slice_idx", "variable", "valuenum"]
+                )
+            sub["charttime"] = pd.to_datetime(sub["charttime"])
+            sub = sub.merge(icu_ref, on="stay_id", how="left")
+            sub["hours_in"] = (
+                (sub["charttime"] - sub["intime"]).dt.total_seconds() / 3600.0
+            )
+            sub = sub[
+                sub["hours_in"].between(0, self.cfg.obs_hours)
+            ].copy()
+            sub["slice_idx"] = (
+                (sub["hours_in"] // self.cfg.slice_hours)
+                .astype("Int64")
+                .clip(0, self.cfg.n_slices - 1)
+            )
+            sub["variable"] = sub["itemid"].map(self._id_to_var)
+            sub = sub.dropna(subset=["variable", "valuenum"])
+            sub["stay_id"] = sub["stay_id"].astype(int)
+            return sub[
+                ["stay_id", "charttime", "intime", "hours_in",
+                 "slice_idx", "variable", "valuenum"]
+            ]
+
+        chart_events = _process_events(ce, "chartevents")
+        lab_events = _process_events(le, "labevents")
+        events = pd.concat([chart_events, lab_events], ignore_index=True)
+
+        self.log.info(
+            f"  Extracted {len(events):,} events across "
+            f"{events['stay_id'].nunique():,} stays"
+        )
+        return events
+
+    # -------------------------------------------------------------------------
+    # 4.2  MODS label computation
+    # -------------------------------------------------------------------------
+    def compute_mods(
+        self, events: pd.DataFrame, cohort: pd.DataFrame
+    ) -> pd.DataFrame:
+        """... (identical to original) ..."""
+        self.log.info("Computing MODS labels (ICU days 2-7)...")
+        ev = events.copy()
+        ev["icu_day"] = (
+            ((ev["charttime"] - ev["intime"]).dt.total_seconds() / 86400.0)
+            .clip(lower=0)
+            .astype(int)
+            + 1
+        )
+
+        def _sofa_organ_failures(grp: pd.DataFrame) -> int:
+            def _safe_mean(var: str) -> float:
+                vals = grp[grp["variable"] == var]["valuenum"]
+                return float(vals.mean()) if len(vals) > 0 else np.nan
+
+            pao2 = _safe_mean("pao2")
+            fio2 = _safe_mean("fio2")
+            creatinine = _safe_mean("creatinine")
+            bilirubin = _safe_mean("bilirubin")
+            platelets = _safe_mean("platelet")
+            map_val = _safe_mean("map")
+            gcs = _safe_mean("gcs_total")
+
+            failures = 0
+            if (not np.isnan(pao2)) and (not np.isnan(fio2)):
+                if (pao2 / max(fio2 / 100.0, 0.21)) < 300:
+                    failures += 1
+            if (not np.isnan(creatinine)) and creatinine >= 2.0:
+                failures += 1
+            if (not np.isnan(bilirubin)) and bilirubin >= 2.0:
+                failures += 1
+            if (not np.isnan(platelets)) and platelets < 100:
+                failures += 1
+            if (not np.isnan(map_val)) and map_val < 70:
+                failures += 1
+            if (not np.isnan(gcs)) and gcs < 13:
+                failures += 1
+
+            return int(failures >= 2)
+
+        d2_to_d7 = ev[ev["icu_day"].between(2, 7)]
+        mods_map: Dict[int, int] = {}
+        for (sid, _), grp in d2_to_d7.groupby(["stay_id", "icu_day"]):
+            if _sofa_organ_failures(grp):
+                mods_map[int(sid)] = 1
+
+        day1 = ev[ev["icu_day"] == 1]
+        pre_existing: Dict[int, bool] = {}
+        for (sid, _), grp in day1.groupby(["stay_id", "icu_day"]):
+            if _sofa_organ_failures(grp):
+                pre_existing[int(sid)] = True
+
+        cohort = cohort.copy()
+        cohort["mods_label"] = (
+            cohort["stay_id"].map(mods_map).fillna(0).astype(int)
+        )
+        pre_mask = cohort["stay_id"].isin(pre_existing)
+        n_excluded = int(pre_mask.sum())
+        cohort = cohort[~pre_mask].reset_index(drop=True)
+
+        self.log.info(f"  Excluded {n_excluded:,} patients with day-1 MODS")
+        self.log.info(
+            f"  Final cohort: {len(cohort):,} patients | "
+            f"MODS+ = {cohort['mods_label'].sum():,} "
+            f"({cohort['mods_label'].mean():.1%}) | "
+            f"Mort+ = {cohort['mortality_28d'].sum():,} "
+            f"({cohort['mortality_28d'].mean():.1%})"
+        )
+        return cohort
+
+    # -------------------------------------------------------------------------
+    # 4.3  Intervention flags
+    # -------------------------------------------------------------------------
+    def build_interventions(
+        self, tables: Dict[str, pd.DataFrame], cohort: pd.DataFrame
+    ) -> pd.DataFrame:
+        """... (identical to original) ..."""
+        self.log.info("Building intervention flags...")
+        proc = tables["procedureevents"]
+        inp = tables["inputevents"]
+        icu = tables["icustays"]
+
+        icu_ref = icu[["stay_id", "intime"]].copy()
+        icu_ref["intime"] = pd.to_datetime(icu_ref["intime"])
+
+        def _slice_intervention(
+            df: pd.DataFrame, var_name: str, item_ids: set
+        ) -> pd.DataFrame:
+            sub = df[df["itemid"].isin(item_ids)].copy()
+            if len(sub) == 0:
+                return pd.DataFrame(
+                    columns=["stay_id", "slice_idx", "variable", "value"]
+                )
+            sub["starttime"] = pd.to_datetime(sub["starttime"])
+            sub = sub.merge(icu_ref, on="stay_id", how="left")
+            sub["hours_start"] = (
+                (sub["starttime"] - sub["intime"]).dt.total_seconds() / 3600.0
+            )
+
+            rows = []
+            for _, row in sub.iterrows():
+                h_start = max(0.0, row["hours_start"])
+                h_end = min(float(self.cfg.obs_hours), h_start + 4.0)
+                slice_start = int(h_start // self.cfg.slice_hours)
+                slice_end = min(
+                    int(h_end // self.cfg.slice_hours) + 1,
+                    self.cfg.n_slices
+                )
+                for sl in range(slice_start, slice_end):
+                    rows.append({
+                        "stay_id": int(row["stay_id"]),
+                        "slice_idx": sl,
+                        "variable": var_name,
+                        "value": 1,
+                    })
+            if not rows:
+                return pd.DataFrame(
+                    columns=["stay_id", "slice_idx", "variable", "value"]
+                )
+            return pd.DataFrame(rows)
+
+        mv = _slice_intervention(
+            proc, "mechanical_ventilation", {225792, 225794}
+        )
+        rrt = _slice_intervention(
+            proc, "renal_replacement", {225441, 229268, 225158}
+        )
+        vaso = _slice_intervention(
+            inp, "vasopressor",
+            {221906, 221749, 221662, 222315, 221986, 229617}
+        )
+
+        interventions = pd.concat([mv, rrt, vaso], ignore_index=True)
+        self.log.info(f"  Built {len(interventions):,} intervention-slice entries")
+        return interventions
+
+    # -------------------------------------------------------------------------
+    # 4.4  Extended static features (first-24h only)
+    # -------------------------------------------------------------------------
+    def build_extended_static(
+        self,
+        tables: Dict[str, pd.DataFrame],
+        cohort: pd.DataFrame,
+        events: Optional[pd.DataFrame] = None,
+    ) -> pd.DataFrame:
+        """... (identical to original) ..."""
+        self.log.info("Building extended static features (first 24h only)...")
+        ce = tables["chartevents"]
+        proc = tables["procedureevents"]
+        inp = tables["inputevents"]
+        icu = tables["icustays"]
+
+        icu_ref = icu[["stay_id", "intime"]].copy()
+        icu_ref["intime"] = pd.to_datetime(icu_ref["intime"])
+
+        def _restrict_to_first_24h(
+            df: pd.DataFrame, time_col: str
+        ) -> pd.DataFrame:
+            df = df.copy()
+            df[time_col] = pd.to_datetime(df[time_col])
+            df = df.merge(icu_ref, on="stay_id", how="left")
+            df["hours_in"] = (
+                (df[time_col] - df["intime"]).dt.total_seconds() / 3600.0
+            )
+            return df[df["hours_in"].between(0, 24)]
+
+        wt_items = {224639, 226512, 226531}
+        wt_data = ce[
+            ce["itemid"].isin(wt_items)
+            & ce["valuenum"].between(20, 400)
+        ].copy()
+        wt_data["stay_id"] = wt_data["stay_id"].astype(int)
+        wt_data = _restrict_to_first_24h(wt_data, "charttime")
+        wt_map = (
+            wt_data.groupby("stay_id")["valuenum"]
+            .median()
+            .rename("weight_median")
+            .reset_index()
+        )
+
+        plt_data = ce[ce["itemid"] == 51265].copy()
+        plt_data["stay_id"] = plt_data["stay_id"].astype(int)
+        plt_data = _restrict_to_first_24h(plt_data, "charttime")
+        plt_map = (
+            plt_data.groupby("stay_id")["valuenum"]
+            .min()
+            .rename("platelet_min_first24h")
+            .reset_index()
+        )
+
+        proc_24 = _restrict_to_first_24h(proc, "starttime")
+        proc_24["stay_id"] = proc_24["stay_id"].astype(int)
+
+        mv_flag = (
+            proc_24[proc_24["itemid"].isin({225792, 225794})]
+            .groupby("stay_id").size().gt(0)
+            .astype(int).rename("mechvent_first24h").reset_index()
+        )
+        il_flag = (
+            proc_24[proc_24["itemid"].isin({227719, 225752, 228169})]
+            .groupby("stay_id").size().gt(0)
+            .astype(int).rename("invasive_line_first24h").reset_index()
+        )
+
+        inp_24 = _restrict_to_first_24h(inp, "starttime")
+        inp_24["stay_id"] = inp_24["stay_id"].astype(int)
+        vaso_flag = (
+            inp_24[inp_24["itemid"].isin(
+                {221906, 221749, 221662, 222315, 221986}
+            )]
+            .groupby("stay_id").size().gt(0)
+            .astype(int).rename("vasopressor_first24h").reset_index()
+        )
+
+        if events is None:
+            events = self.build_events(tables, cohort)
+        ev_24 = events[events["hours_in"] < 24].copy()
+        saps2_map = self._compute_saps2_proxy(ev_24)
+
+        ext = cohort[["stay_id"]].copy()
+        for df_part in [wt_map, plt_map, mv_flag, vaso_flag, il_flag, saps2_map]:
+            if len(df_part) > 0:
+                ext = ext.merge(df_part, on="stay_id", how="left")
+
+        fill_cols = [
+            "weight_median", "platelet_min_first24h", "mechvent_first24h",
+            "vasopressor_first24h", "invasive_line_first24h", "saps2_proxy",
+        ]
+        for col in fill_cols:
+            if col not in ext.columns:
+                ext[col] = 0.0
+            ext[col] = ext[col].fillna(0.0)
+
+        self.log.info(f"  Extended static features: {ext.shape[1] - 1} variables")
+        return ext
+
+    @staticmethod
+    def _compute_saps2_proxy(events_24h: pd.DataFrame) -> pd.DataFrame:
+        """... (identical to original) ..."""
+        if len(events_24h) == 0:
+            return pd.DataFrame(columns=["stay_id", "saps2_proxy"])
+
+        def _score_for_stay(grp: pd.DataFrame) -> float:
+            def _val(var: str) -> float:
+                vals = grp[grp["variable"] == var]["valuenum"]
+                return float(vals.mean()) if len(vals) > 0 else np.nan
+
+            hr = _val("heart_rate")
+            sbp = _val("sbp")
+            temp = _val("temperature")
+            gcs = _val("gcs_total")
+            bili = _val("bilirubin")
+            wbc = _val("wbc")
+            pao2 = _val("pao2")
+            fio2 = _val("fio2")
+            cr = _val("creatinine")
+
+            score = 0.0
+            if not np.isnan(hr):
+                if hr < 40: score += 11
+                elif hr >= 160: score += 7
+                elif hr >= 120: score += 4
+                elif hr >= 70: score += 0
+                else: score += 2
+            if not np.isnan(sbp):
+                if sbp < 70: score += 13
+                elif sbp < 100: score += 5
+                elif sbp >= 200: score += 2
+            if not np.isnan(temp) and temp >= 39.0: score += 3
+            if not np.isnan(gcs):
+                if gcs < 6: score += 26
+                elif gcs < 9: score += 13
+                elif gcs < 11: score += 7
+                elif gcs < 14: score += 5
+            if not np.isnan(bili):
+                if bili >= 6.0: score += 9
+                elif bili >= 4.0: score += 4
+            if not np.isnan(wbc):
+                if wbc < 1.0: score += 12
+                elif wbc >= 20.0: score += 3
+            if (not np.isnan(pao2)) and (not np.isnan(fio2)):
+                pf_ratio = pao2 / max(fio2 / 100.0, 0.21)
+                if pf_ratio < 100: score += 11
+                elif pf_ratio < 200: score += 9
+                else: score += 6
+            if not np.isnan(cr):
+                if cr >= 3.5: score += 10
+                elif cr >= 1.2: score += 4
+            return score
+
+        scores = events_24h.groupby("stay_id").apply(_score_for_stay)
+        return scores.rename("saps2_proxy").reset_index()
+
+    # -------------------------------------------------------------------------
+    # 4.5  Tensor construction
+    # -------------------------------------------------------------------------
+    def build_tensor(
+        self,
+        cohort: pd.DataFrame,
+        events: pd.DataFrame,
+        interventions: pd.DataFrame,
+        static_ext: pd.DataFrame,
+        fit: bool = False,
+    ) -> Tuple[np.ndarray, np.ndarray, pd.DataFrame]:
+        """... (identical to original with MICE fix) ..."""
+        cfg = self.cfg
+        phys = cfg.phys_names
+        interv_names = cfg.intervention_names
+        n_phys = cfg.n_phys
+        n_interv = cfg.n_interv
+        n_slices = cfg.n_slices
+        n_feat = cfg.raw_feature_dim
+        N = len(cohort)
+
+        if N == 0:
+            raise ValueError(
+                "build_tensor received an empty cohort split. "
+                "Check the split fractions or cohort filtering."
+            )
+
+        sid_to_idx = {
+            int(s): i for i, s in enumerate(cohort["stay_id"].astype(int))
+        }
+
+        X = np.full((N, n_slices, n_feat), np.nan, dtype=np.float32)
+        X[:, :, n_phys:2 * n_phys] = 1.0
+
+        phys_events = events[events["variable"].isin(phys)]
+        grp = (
+            phys_events.groupby(["stay_id", "slice_idx", "variable"])["valuenum"]
+            .median()
+            .reset_index()
+        )
+        for _, row in grp.iterrows():
+            sid = int(row["stay_id"])
+            sl = int(row["slice_idx"])
+            if sid not in sid_to_idx or sl >= n_slices:
+                continue
+            var = row["variable"]
+            if var not in phys:
+                continue
+            pi = sid_to_idx[sid]
+            j = phys.index(var)
+            X[pi, sl, j] = float(row["valuenum"])
+            X[pi, sl, n_phys + j] = 0.0
+
+        if len(interventions) > 0:
+            iv_grp = (
+                interventions.groupby(["stay_id", "slice_idx", "variable"])["value"]
+                .max()
+                .reset_index()
+            )
+            iv_offset = 2 * n_phys
+            for _, row in iv_grp.iterrows():
+                sid = int(row["stay_id"])
+                sl = int(row["slice_idx"])
+                if sid not in sid_to_idx or sl >= n_slices:
+                    continue
+                if row["variable"] not in interv_names:
+                    continue
+                pi = sid_to_idx[sid]
+                k = interv_names.index(row["variable"])
+                X[pi, sl, iv_offset + k] = float(row["value"]) if not pd.isna(row["value"]) else 0.0
+
+        if fit:
+            self._fit_mice_imputer(X, phys)
+        if self.mice_imputer is not None:
+            X = self._apply_mice_imputer(X, phys)
+
+        is_vital = [v in cfg.vital_names for v in phys]
+        for pi in range(N):
+            for j in range(n_phys):
+                series = X[pi, :, j].copy()
+                if np.isnan(series).all():
+                    continue
+                last_valid = np.nan
+                carry_count = 0
+                max_locf = 3 if is_vital[j] else 1
+                for t in range(len(series)):
+                    if not np.isnan(series[t]):
+                        last_valid = series[t]
+                        carry_count = 0
+                    elif not np.isnan(last_valid) and carry_count < max_locf:
+                        series[t] = last_valid
+                        carry_count += 1
+                    else:
+                        carry_count += 1
+                X[pi, :, j] = series
+
+        if fit:
+            self.train_medians = {}
+            for j, var in enumerate(phys):
+                self.train_medians[var] = {}
+                for sl in range(n_slices):
+                    vals = X[:, sl, j]
+                    valid = vals[~np.isnan(vals)]
+                    self.train_medians[var][sl] = (
+                        float(np.median(valid)) if len(valid) > 0 else 0.0
+                    )
+            self.fitted = True
+
+        if not self.fitted:
+            raise RuntimeError(
+                "FeatureEngineer statistics have not been fit. "
+                "Call build_tensor(..., fit=True) on the training split first."
+            )
+
+        for j, var in enumerate(phys):
+            for sl in range(n_slices):
+                mask = np.isnan(X[:, sl, j])
+                if mask.any():
+                    X[mask, sl, j] = self.train_medians.get(var, {}).get(sl, 0.0)
+
+        roc_offset = 2 * n_phys + n_interv
+        rmin_offset = roc_offset + n_phys
+        rmax_offset = rmin_offset + n_phys
+
+        X[:, 1:, roc_offset:roc_offset + n_phys] = (
+            X[:, 1:, :n_phys] - X[:, :-1, :n_phys]
+        )
+        X[:, 0, roc_offset:roc_offset + n_phys] = 0.0
+
+        for sl in range(n_slices):
+            lo = max(0, sl - 2)
+            window = X[:, lo:sl + 1, :n_phys]
+            X[:, sl, rmin_offset:rmin_offset + n_phys] = window.min(axis=1)
+            X[:, sl, rmax_offset:rmax_offset + n_phys] = window.max(axis=1)
+
+        if fit:
+            flat = X.reshape(-1, n_feat)
+            self.train_mean = np.nanmean(flat, axis=0)
+            self.train_std = np.nanstd(flat, axis=0) + 1e-8
+            binary_cols = (
+                list(range(n_phys, 2 * n_phys))
+                + list(range(2 * n_phys, 2 * n_phys + n_interv))
+            )
+            self.train_mean[binary_cols] = 0.0
+            self.train_std[binary_cols] = 1.0
+
+        if self.train_mean is None or self.train_std is None:
+            raise RuntimeError(
+                "Z-score statistics not fit. "
+                "Call build_tensor(..., fit=True) on training split first."
+            )
+
+        X = (X - self.train_mean) / self.train_std
+        X = np.nan_to_num(X, nan=0.0).astype(np.float32)
+
+        base_cols = cfg.static_base
+        ext_cols = cfg.static_ext
+        Xs_base = cohort[base_cols].fillna(0).values.astype(np.float32)
+        merged = cohort[["stay_id"]].merge(static_ext, on="stay_id", how="left")
+        Xs_ext = merged[ext_cols].fillna(0).values.astype(np.float32)
+        Xs = np.column_stack([Xs_base, Xs_ext])
+
+        if fit:
+            self.static_mean = Xs.mean(axis=0)
+            self.static_std = Xs.std(axis=0) + 1e-8
+
+        if self.static_mean is None or self.static_std is None:
+            raise RuntimeError(
+                "Static feature statistics not fit. "
+                "Call build_tensor(..., fit=True) on training split first."
+            )
+
+        Xs = ((Xs - self.static_mean) / self.static_std).astype(np.float32)
+
+        meta = cohort[["stay_id", "mods_label", "mortality_28d"]].reset_index(drop=True)
+        self.log.info(
+            f"  Tensor built: N={N} | X_time={X.shape} | X_static={Xs.shape}"
+        )
+        return X, Xs, meta
+
+    def _fit_mice_imputer(
+        self, X: np.ndarray, phys_vars: List[str]
+    ) -> None:
+        n_phys = len(phys_vars)
+        N, T, _ = X.shape
+        phys_data = X[:, :, :n_phys].reshape(N * T, n_phys)
+
+        self.mice_valid_cols = ~np.isnan(phys_data).all(axis=0)
+        n_valid = self.mice_valid_cols.sum()
+
+        if n_valid == 0:
+            self.log.info("  MICE: all phys columns entirely NaN in training, skipping.")
+            self.mice_imputer = None
+            return
+
+        if n_valid < n_phys:
+            skipped_vars = [phys_vars[i] for i in range(n_phys) if not self.mice_valid_cols[i]]
+            self.log.info(
+                f"  MICE: skipping {n_phys - n_valid} entirely missing columns: {skipped_vars}"
+            )
+
+        phys_data_valid = phys_data[:, self.mice_valid_cols]
+        if not np.isnan(phys_data_valid).any():
+            self.log.info("  MICE: no missing values in valid training phys data, skipping.")
+            self.mice_imputer = None
+            return
+
+        self.log.info(
+            f"  Fitting MICE imputer on {phys_data_valid.shape[0]} training samples "
+            f"({n_valid} valid features)..."
+        )
+        self.mice_imputer = IterativeImputer(
+            estimator=KNeighborsRegressor(
+                n_neighbors=self.cfg.mice_n_neighbors
+            ),
+            max_iter=self.cfg.mice_max_iter,
+            random_state=self.cfg.seed,
+            verbose=0,
+        )
+        self.mice_imputer.fit(phys_data_valid)
+        self.log.info("  MICE imputer fitted.")
+
+    def _apply_mice_imputer(
+        self, X: np.ndarray, phys_vars: List[str]
+    ) -> np.ndarray:
+        if self.mice_imputer is None:
+            return X
+
+        n_phys = len(phys_vars)
+        N, T, _ = X.shape
+
+        for t in range(T):
+            phys_slice = X[:, t, :n_phys].copy()
+            phys_slice_valid = phys_slice[:, self.mice_valid_cols]
+            was_missing_valid = np.isnan(phys_slice_valid)
+
+            if not was_missing_valid.any():
+                continue
+
+            phys_imputed_valid = self.mice_imputer.transform(phys_slice_valid)
+            phys_slice[:, self.mice_valid_cols] = phys_imputed_valid
+            X[:, t, :n_phys] = phys_slice
+
+            for idx, j in enumerate(np.where(self.mice_valid_cols)[0]):
+                X[was_missing_valid[:, idx], t, n_phys + j] = 0.0
+
+        return X
+
+    # -------------------------------------------------------------------------
+    # 4.6  Severity baselines
+    # -------------------------------------------------------------------------
+    def compute_severity_baselines(
+        self, events: pd.DataFrame, cohort: pd.DataFrame
+    ) -> pd.DataFrame:
+        """... (identical to original) ..."""
+        self.log.info("Computing severity baselines (SOFA-24h)...")
+        ev = events.copy()
+        ev["icu_day"] = (
+            ((ev["charttime"] - ev["intime"]).dt.total_seconds() / 86400.0)
+            .clip(lower=0).astype(int) + 1
+        )
+        day1 = ev[ev["icu_day"] == 1]
+
+        def _sofa_score(grp: pd.DataFrame) -> int:
+            def _val(var: str) -> float:
+                vals = grp[grp["variable"] == var]["valuenum"]
+                return float(vals.mean()) if len(vals) > 0 else np.nan
+
+            pao2 = _val("pao2")
+            fio2 = _val("fio2")
+            cr = _val("creatinine")
+            bili = _val("bilirubin")
+            plt_ = _val("platelet")
+            mp = _val("map")
+            gcs = _val("gcs_total")
+
+            score = 0
+            if (not np.isnan(pao2)) and (not np.isnan(fio2)):
+                score += int((pao2 / max(fio2 / 100.0, 0.21)) < 300)
+            score += int(cr >= 2.0) if not np.isnan(cr) else 0
+            score += int(bili >= 2.0) if not np.isnan(bili) else 0
+            score += int(plt_ < 100) if not np.isnan(plt_) else 0
+            score += int(mp < 70) if not np.isnan(mp) else 0
+            score += int(gcs < 13) if not np.isnan(gcs) else 0
+            return score
+
+        sofa_map: Dict[int, int] = {}
+        for (sid, _), grp in day1.groupby(["stay_id", "icu_day"]):
+            sofa_map[int(sid)] = _sofa_score(grp)
+
+        sev = cohort[["stay_id", "iss_proxy", "chest_ais_max"]].copy()
+        sev["sofa_24h"] = sev["stay_id"].map(sofa_map).fillna(0).astype(int)
+        self.log.info(f"  SOFA-24h computed for {len(sev):,} patients")
+        return sev
+
+
+# =============================================================================
+# 5.  THREE-WAY CHRONOLOGICAL SPLIT (unchanged)
+# =============================================================================
+def split_cohort_three_way(
+    df: pd.DataFrame,
+    train_frac: float,
+    stopval_frac: float,
+    logger: Optional[logging.Logger] = None,
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """... (identical to original) ..."""
+    if train_frac + stopval_frac >= 1.0:
+        raise ValueError(
+            "train_frac + stopval_frac must be < 1.0 to leave room for a test set."
+        )
+
+    df_sorted = df.sort_values(["split_year", "stay_id"]).reset_index(drop=True)
+    n_total = len(df_sorted)
+    n_train = int(round(n_total * train_frac))
+    n_stopval = int(round(n_total * stopval_frac))
+
+    n_train = max(1, min(n_train, n_total - 2))
+    n_stopval = max(1, min(n_stopval, n_total - n_train - 1))
+
+    train = df_sorted.iloc[:n_train].reset_index(drop=True)
+    stopval = df_sorted.iloc[n_train:n_train + n_stopval].reset_index(drop=True)
+    test = df_sorted.iloc[n_train + n_stopval:].reset_index(drop=True)
+
+    if logger:
+        logger.info(
+            f"Chronological 3-way split: "
+            f"Train={len(train)} ({len(train) / n_total:.1%}) | "
+            f"Stop-Val={len(stopval)} ({len(stopval) / n_total:.1%}) | "
+            f"Test={len(test)} ({len(test) / n_total:.1%})"
+        )
+        for name, part in [("Train", train), ("Stop-Val", stopval), ("Test", test)]:
+            logger.info(
+                f"  {name}: years {part['split_year'].min()}-{part['split_year'].max()} | "
+                f"MODS+ = {part['mods_label'].sum()}/{len(part)} "
+                f"({part['mods_label'].mean():.1%}) | "
+                f"Mort+ = {part['mortality_28d'].sum()}/{len(part)} "
+                f"({part['mortality_28d'].mean():.1%})"
+            )
+
+    return train, stopval, test
+
+
+# =============================================================================
+# 6.  LINEAR-GAUSSIAN DYNAMIC BAYESIAN NETWORK (original, unchanged)
+# =============================================================================
+class LinearGaussianDBN:
+    """
+    Linear-Gaussian 2-timeslice Dynamic Bayesian Network.
+
+    Models the transition dynamics p(X_{t+1} | X_t) using Lasso-regularised
+    linear regression for each physiological variable. Extracts probabilistic
+    features (prediction, residual, predictive std) for downstream use.
+    """
+
+    def __init__(self, cfg: PipelineConfig, logger: logging.Logger):
+        self.cfg = cfg
+        self.log = logger
+        self.var_names: List[str] = []
+        self.models: Dict[str, Dict[str, Any]] = {}
+        self.active_vars: List[int] = []
+        self.fitted = False
+
+    def fit(self, X_time: np.ndarray, var_names: List[str]) -> "LinearGaussianDBN":
+        self.var_names = var_names
+        n_phys = len(var_names)
+
+        Xt = X_time[:, :-1, :n_phys].reshape(-1, n_phys).astype(np.float64)
+        Xt1 = X_time[:, 1:, :n_phys].reshape(-1, n_phys).astype(np.float64)
+
+        self.log.info(
+            f"  Fitting DBN on {n_phys} variables "
+            f"({len(Xt):,} transitions, training set only)..."
+        )
+
+        for j, var in enumerate(var_names):
+            y = Xt1[:, j]
+
+            lasso = LassoCV(
+                cv=self.cfg.dbn_lasso_cv,
+                max_iter=5000,
+                n_jobs=-1,
+                random_state=self.cfg.seed,
+                alphas=np.logspace(-3, 1, self.cfg.dbn_lasso_alphas),
+            )
+            lasso.fit(Xt, y)
+
+            coef_abs = np.abs(lasso.coef_)
+            top4 = np.argsort(coef_abs)[::-1][:4]
+            active = [i for i in top4 if coef_abs[i] > 1e-6]
+            if not active:
+                active = [j]
+
+            ols = LinearRegression()
+            ols.fit(Xt[:, active], y)
+            residuals = y - ols.predict(Xt[:, active])
+
+            self.models[var] = {
+                "coef": ols.coef_,
+                "intercept": float(ols.intercept_),
+                "sigma": float(np.std(residuals)) + 1e-6,
+                "parents": active,
+            }
+
+        self.fitted = True
+        self.log.info(f"  DBN fitted: {len(self.models)} variable models")
+        return self
+
+    def validate(self, X_time: np.ndarray, label: str = "") -> float:
+        if not self.fitted:
+            raise RuntimeError("DBN must be fit before validation.")
+
+        n_phys = len(self.var_names)
+        Xt = X_time[:, :-1, :n_phys].reshape(-1, n_phys).astype(np.float64)
+        Xt1 = X_time[:, 1:, :n_phys].reshape(-1, n_phys).astype(np.float64)
+
+        maes = []
+        for j, var in enumerate(self.var_names):
+            m = self.models[var]
+            pred = Xt[:, m["parents"]] @ m["coef"] + m["intercept"]
+            target_std = np.std(Xt1[:, j]) + 1e-6
+            maes.append(np.mean(np.abs(pred - Xt1[:, j])) / target_std)
+
+        nmae = float(np.mean(maes))
+        tag = f" [{label}]" if label else ""
+        self.log.info(f"  DBN nMAE{tag} = {nmae:.4f} (threshold={self.cfg.dbn_max_nmae})")
+
+        if nmae > self.cfg.dbn_max_nmae:
+            self.log.warning(
+                f"  DBN nMAE{tag} exceeds threshold {self.cfg.dbn_max_nmae:.4f} — "
+                f"interpret transition model quality with caution."
+            )
+
+        return nmae
+
+    def select_informative_vars(
+        self, X_time: np.ndarray, y_mods: np.ndarray
+    ) -> List[int]:
+        threshold = self.cfg.dbn_mi_threshold
+        n_phys = len(self.var_names)
+        N, n_sl, _ = X_time.shape
+        n_transitions = n_sl - 1
+        active = []
+
+        for j, var in enumerate(self.var_names):
+            m = self.models[var]
+            residuals = []
+            for t in range(n_transitions):
+                Xt = X_time[:, t, :n_phys]
+                Xt1 = X_time[:, t + 1, :n_phys]
+                pred = Xt[:, m["parents"]] @ m["coef"] + m["intercept"]
+                residuals.append(np.abs(Xt1[:, j] - pred))
+
+            mean_residual = np.stack(residuals, axis=1).mean(axis=1)
+
+            disc = KBinsDiscretizer(
+                n_bins=5, encode="ordinal", strategy="quantile"
+            )
+            resid_bins = (
+                disc.fit_transform(mean_residual.reshape(-1, 1))
+                .ravel()
+                .astype(int)
+            )
+            mi = mutual_info_score(y_mods.astype(int), resid_bins)
+
+            if mi >= threshold:
+                active.append(j)
+
+        self.active_vars = active
+        kept_names = [self.var_names[i] for i in active]
+        self.log.info(
+            f"  MI gate: retained {len(active)}/{n_phys} variables "
+            f"(MI >= {threshold}): {kept_names}"
+        )
+        return active
+
+    def extract_features(self, X_time: np.ndarray) -> np.ndarray:
+        if not self.fitted:
+            raise RuntimeError("DBN must be fit before feature extraction.")
+
+        n_phys = len(self.var_names)
+        N, n_sl, _ = X_time.shape
+        n_transitions = n_sl - 1
+
+        vars_to_use = self.active_vars if self.active_vars else list(range(n_phys))
+        n_active = len(vars_to_use)
+        features = np.zeros((N, n_transitions, 3 * n_active), dtype=np.float32)
+
+        for t in range(n_transitions):
+            Xt = X_time[:, t, :n_phys]
+            Xt1 = X_time[:, t + 1, :n_phys]
+
+            for out_j, in_j in enumerate(vars_to_use):
+                m = self.models[self.var_names[in_j]]
+                pred = Xt[:, m["parents"]] @ m["coef"] + m["intercept"]
+
+                features[:, t, out_j] = pred
+                features[:, t, n_active + out_j] = Xt1[:, in_j] - pred
+                features[:, t, 2 * n_active + out_j] = m["sigma"]
+
+        return features
+
+
+# =============================================================================
+# 7.  DATASET & ENHANCED NEURAL NETWORK MODELS
+# =============================================================================
+class MODSDataset(Dataset):
+    """PyTorch Dataset for the MODS prediction task."""
+
+    def __init__(
+        self,
+        raw_time: np.ndarray,
+        dbn_features: np.ndarray,
+        static_features: np.ndarray,
+        y_mods: np.ndarray,
+        y_mort: np.ndarray,
+    ):
+        self.raw = torch.from_numpy(raw_time).float()
+        self.dbn = torch.from_numpy(dbn_features).float() if dbn_features is not None else torch.zeros(raw_time.shape[0], 1)
+        self.static = torch.from_numpy(static_features).float()
+        self.y_mods = torch.from_numpy(y_mods).float()
+        self.y_mort = torch.from_numpy(y_mort).float() if y_mort is not None else torch.zeros_like(y_mods)
+
+    def __len__(self) -> int:
+        return len(self.y_mods)
+
+    def __getitem__(
+        self, idx: int
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return (
+            self.raw[idx],
+            self.dbn[idx],
+            self.static[idx],
+            self.y_mods[idx],
+            self.y_mort[idx],
+        )
+
+
+class StaticEncoder(nn.Module):
+    """Simplified static encoder: single linear layer + LayerNorm + GELU + Dropout."""
+    def __init__(self, n_in, d_out, dropout):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(n_in, d_out),
+            nn.LayerNorm(d_out),
+            nn.GELU(),
+            nn.Dropout(dropout)
+        )
+        self.output_dim = d_out
+
+    def forward(self, x): return self.net(x)
+
+
+class FeatureAttention(nn.Module):
+    """Soft attention over input features for each time slice."""
+    def __init__(self, d_input):
+        super().__init__()
+        self.attn = nn.Sequential(
+            nn.Linear(d_input, d_input // 2),
+            nn.ReLU(),
+            nn.Linear(d_input // 2, d_input),
+            nn.Sigmoid()
+        )
+
+    def forward(self, x):
+        weights = self.attn(x)  # (B, T, d_input)
+        return x * weights
+
+
+class TemporalEncoder(nn.Module):
+    """Pre-LayerNorm Transformer encoder for temporal sequences."""
+
+    def __init__(
+        self,
+        d_input: int,
+        d_model: int,
+        n_heads: int,
+        n_layers: int,
+        d_ff: int,
+        n_positions: int,
+        dropout: float,
+    ):
+        super().__init__()
+        self.input_projection = nn.Linear(d_input, d_model)
+        self.position_embedding = nn.Embedding(n_positions, d_model)
+        self.encoder_layers = nn.ModuleList([
+            nn.TransformerEncoderLayer(
+                d_model=d_model,
+                nhead=n_heads,
+                dim_feedforward=d_ff,
+                dropout=dropout,
+                batch_first=True,
+                norm_first=True,
+            )
+            for _ in range(n_layers)
+        ])
+        self.final_norm = nn.LayerNorm(d_model)
+        self.d_model = d_model
+
+    def forward(
+        self, x: torch.Tensor, return_attn: bool = False
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        B, T, _ = x.shape
+        positions = torch.arange(T, device=x.device).unsqueeze(0)
+        h = self.input_projection(x) + self.position_embedding(positions)
+
+        attention_weights = []
+        for layer in self.encoder_layers:
+            h_normed = layer.norm1(h)
+            attn_output, attn_w = layer.self_attn(
+                h_normed, h_normed, h_normed,
+                need_weights=True,
+                average_attn_weights=True,
+            )
+            h = h + layer.dropout1(attn_output)
+            h = h + layer.dropout2(
+                layer.linear2(
+                    layer.dropout(
+                        layer.activation(layer.linear1(layer.norm2(h)))
+                    )
+                )
+            )
+            attention_weights.append(attn_w)
+
+        h = self.final_norm(h)
+        pooled = h.mean(dim=1)
+
+        if return_attn:
+            attn_profile = torch.stack(attention_weights, dim=0).mean(dim=0).mean(dim=1)
+            return pooled, attn_profile
+
+        return pooled, None
+
+
+class FocalLoss(nn.Module):
+    """Focal loss with tuned alpha and gamma."""
+    def __init__(self, alpha: float = 0.8, gamma: float = 1.5):
+        super().__init__()
+        self.alpha = alpha
+        self.gamma = gamma
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        bce_loss = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
+        pt = torch.exp(-bce_loss)
+        alpha_t = self.alpha * targets + (1 - self.alpha) * (1 - targets)
+        focal_loss = alpha_t * ((1 - pt) ** self.gamma) * bce_loss
+        return focal_loss.mean()
+
+
+class HybridModel(nn.Module):
+    """
+    Dual-stream DBN-Transformer with feature attention, simplified static encoder,
+    and feature gating.
+    """
+
+    def __init__(
+        self,
+        d_raw: int,
+        d_dbn: int,
+        n_static: int,
+        cfg: PipelineConfig,
+        use_dbn: bool = True,
+        use_gate: bool = True,
+    ):
+        super().__init__()
+        self.use_dbn = use_dbn
+        self.use_gate = use_gate
+        d_half = cfg.d_model // 2
+
+        self.feature_attn = FeatureAttention(d_raw)  # NEW: feature attention
+
+        self.raw_encoder = TemporalEncoder(
+            d_input=d_raw,
+            d_model=cfg.d_model,
+            n_heads=cfg.n_heads,
+            n_layers=cfg.n_layers,
+            d_ff=cfg.d_ff,
+            n_positions=cfg.n_slices,
+            dropout=cfg.dropout,
+        )
+
+        if use_dbn:
+            self.dbn_encoder = TemporalEncoder(
+                d_input=d_dbn,
+                d_model=d_half,
+                n_heads=max(1, cfg.n_heads // 2),
+                n_layers=cfg.n_layers,
+                d_ff=cfg.d_ff // 2,
+                n_positions=cfg.n_slices - 1,
+                dropout=cfg.dropout,
+            )
+        else:
+            self.dbn_encoder = None
+
+        self.static_encoder = StaticEncoder(n_static, 32, cfg.dropout)  # simplified static encoder
+
+        fused_dim = cfg.d_model
+        if use_dbn:
+            fused_dim += d_half
+        fused_dim += 32
+
+        if use_gate:
+            self.gate = nn.Sequential(
+                nn.Linear(fused_dim, fused_dim),
+                nn.Sigmoid(),
+            )
+        else:
+            self.gate = nn.Identity()
+
+        self.head_mods = nn.Sequential(
+            nn.Linear(fused_dim, 64),
+            nn.GELU(),
+            nn.Dropout(cfg.dropout),
+            nn.Linear(64, 32),
+            nn.GELU(),
+            nn.Dropout(cfg.dropout),
+            nn.Linear(32, 1),
+        )
+        self.head_mort = nn.Sequential(
+            nn.Linear(fused_dim, 32),
+            nn.GELU(),
+            nn.Dropout(cfg.dropout),
+            nn.Linear(32, 1),
+        )
+
+    def forward(
+        self,
+        raw_seq: torch.Tensor,
+        dbn_seq: Optional[torch.Tensor],
+        static_in: torch.Tensor,
+        return_attn: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        # Apply feature attention before encoding
+        raw_seq = self.feature_attn(raw_seq)
+        raw_pooled, raw_attn = self.raw_encoder(raw_seq, return_attn=return_attn)
+        features = [raw_pooled]
+
+        if self.use_dbn and dbn_seq is not None and self.dbn_encoder is not None:
+            dbn_pooled, _ = self.dbn_encoder(dbn_seq, return_attn=False)
+            features.append(dbn_pooled)
+
+        static_encoded = self.static_encoder(static_in)
+        features.append(static_encoded)
+
+        fused = torch.cat(features, dim=-1)
+        fused = fused * self.gate(fused)
+
+        mods_logit = self.head_mods(fused).squeeze(-1)
+        mort_logit = self.head_mort(fused).squeeze(-1)
+
+        return mods_logit, mort_logit, raw_attn
+
+
+# =============================================================================
+# 8.  TRAINING UTILITIES WITH DATA AUGMENTATION
+# =============================================================================
+class EarlyStopping:
+    def __init__(self, patience: int = 40, min_delta: float = 0.002):
+        self.patience = patience
+        self.min_delta = min_delta
+        self.best_score = -np.inf
+        self.counter = 0
+        self.best_state: Optional[Dict[str, torch.Tensor]] = None
+
+    def step(self, score: float, state_dict: Dict[str, torch.Tensor]) -> bool:
+        if score > self.best_score + self.min_delta:
+            self.best_score = score
+            self.counter = 0
+            self.best_state = {k: v.cpu().clone() for k, v in state_dict.items()}
+            return False
+        self.counter += 1
+        return self.counter >= self.patience
+
+
+def augment_batch(raw, dbn, static, y_mods, y_mort, cfg):
+    """Apply time-slice masking, feature masking, and mixup."""
+    B, T, F = raw.shape
+    device = raw.device
+
+    # Time-slice masking
+    mask_t = torch.rand(B, T, 1, device=device) < cfg.aug_mask_prob
+    raw = raw * (~mask_t).float()
+
+    # Feature masking within slices
+    mask_f = torch.rand(B, T, F, device=device) < cfg.aug_feat_mask_prob
+    raw = raw * (~mask_f).float()
+
+    # Mixup
+    if cfg.aug_mixup_alpha > 0:
+        lam = np.random.beta(cfg.aug_mixup_alpha, cfg.aug_mixup_alpha)
+        idx = torch.randperm(B, device=device)
+        raw = lam * raw + (1 - lam) * raw[idx]
+        if dbn is not None:
+            dbn = lam * dbn + (1 - lam) * dbn[idx]
+        static = lam * static + (1 - lam) * static[idx]
+        y_mods = lam * y_mods + (1 - lam) * y_mods[idx]
+
+    return raw, dbn, static, y_mods, y_mort
+
+
+def train_model(
+    model: HybridModel,
+    train_loader: DataLoader,
+    stopval_loader: DataLoader,
+    cfg: PipelineConfig,
+    logger: logging.Logger,
+    use_multi_task: bool = False,
+    quiet: bool = False,
+) -> Tuple[HybridModel, List[Dict[str, float]]]:
+    model = model.to(cfg.device)
+
+    loss_mods_fn = FocalLoss(alpha=cfg.focal_alpha_mods, gamma=cfg.focal_gamma_mods)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr_max, weight_decay=cfg.weight_decay)
+    scheduler = torch.optim.lr_scheduler.OneCycleLR(
+        optimizer,
+        max_lr=cfg.lr_max,
+        epochs=cfg.max_epochs,
+        steps_per_epoch=len(train_loader),
+        pct_start=0.15,
+        anneal_strategy="cos",
+    )
+
+    stopper = EarlyStopping(cfg.early_stop_patience, cfg.early_stop_delta)
+    epoch_log: List[Dict[str, float]] = []
+
+    if not quiet:
+        logger.info(
+            f"Training | device={cfg.device} | "
+            f"epochs={cfg.max_epochs} | multi_task={use_multi_task} | "
+            f"focal_gamma_mods={cfg.focal_gamma_mods}"
+        )
+
+    for epoch in range(cfg.max_epochs):
+        model.train()
+        epoch_loss = 0.0
+        n_batches = 0
+
+        for raw_batch, dbn_batch, stat_batch, ym_batch, ymo_batch in train_loader:
+            raw_batch = raw_batch.to(cfg.device)
+            dbn_batch = dbn_batch.to(cfg.device) if dbn_batch is not None else None
+            stat_batch = stat_batch.to(cfg.device)
+            ym_batch = ym_batch.to(cfg.device)
+            ymo_batch = ymo_batch.to(cfg.device)
+
+            # Data augmentation
+            raw_batch, dbn_batch, stat_batch, ym_batch, _ = augment_batch(
+                raw_batch, dbn_batch, stat_batch, ym_batch, ymo_batch, cfg
+            )
+
+            optimizer.zero_grad()
+            logits_mods, logits_mort, _ = model(
+                raw_batch, dbn_batch, stat_batch, return_attn=False
+            )
+
+            loss_mods = loss_mods_fn(logits_mods, ym_batch)
+            if use_multi_task:
+                loss_mort = F.binary_cross_entropy_with_logits(logits_mort, ymo_batch)
+                loss = loss_mods + 0.1 * loss_mort  # small weight for auxiliary task
+            else:
+                loss = loss_mods
+
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.5)
+            optimizer.step()
+            scheduler.step()
+
+            epoch_loss += loss.item()
+            n_batches += 1
+
+        avg_loss = epoch_loss / max(n_batches, 1)
+
+        # Validation
+        model.eval()
+        ym_val, ymo_val, pm_val, pmo_val = [], [], [], []
+        with torch.no_grad():
+            for raw_batch, dbn_batch, stat_batch, ym_batch, ymo_batch in stopval_loader:
+                raw_batch = raw_batch.to(cfg.device)
+                dbn_batch = dbn_batch.to(cfg.device) if dbn_batch is not None else None
+                stat_batch = stat_batch.to(cfg.device)
+
+                logits_mods, logits_mort, _ = model(
+                    raw_batch, dbn_batch, stat_batch, return_attn=False
+                )
+
+                ym_val.append(ym_batch.numpy())
+                ymo_val.append(ymo_batch.numpy())
+                pm_val.append(torch.sigmoid(logits_mods).cpu().numpy())
+                pmo_val.append(torch.sigmoid(logits_mort).cpu().numpy())
+
+        ym_val = np.concatenate(ym_val)
+        pm_val = np.concatenate(pm_val)
+        ymo_val = np.concatenate(ymo_val)
+        pmo_val = np.concatenate(pmo_val)
+
+        auprc_mods = (
+            average_precision_score(ym_val, pm_val)
+            if len(np.unique(ym_val)) > 1 else 0.0
+        )
+        auprc_mort = (
+            average_precision_score(ymo_val, pmo_val)
+            if len(np.unique(ymo_val)) > 1 else 0.0
+        )
+        auroc_mods = (
+            roc_auc_score(ym_val, pm_val)
+            if len(np.unique(ym_val)) > 1 else float("nan")
+        )
+        auroc_mort = (
+            roc_auc_score(ymo_val, pmo_val)
+            if len(np.unique(ymo_val)) > 1 else float("nan")
+        )
+
+        epoch_log.append({
+            "epoch": epoch,
+            "loss": avg_loss,
+            "auprc_mods": auprc_mods,
+            "auprc_mort": auprc_mort,
+            "auroc_mods": auroc_mods,
+            "auroc_mort": auroc_mort,
+        })
+
+        if not quiet and (epoch % 10 == 0 or epoch < 3):
+            logger.info(
+                f"  Ep {epoch:03d} | loss={avg_loss:.4f} | "
+                f"AUPRC_mods(stopval)={auprc_mods:.4f} | "
+                f"AUROC_mods(stopval)={auroc_mods:.4f}"
+            )
+
+        if stopper.step(auprc_mods, model.state_dict()):
+            if not quiet:
+                logger.info(
+                    f"  Early stop at epoch {epoch} | "
+                    f"best AUPRC_mods(stopval)={stopper.best_score:.4f}"
+                )
+            break
+
+    if stopper.best_state is not None:
+        model.load_state_dict(stopper.best_state)
+    else:
+        logger.warning("Early stopping best state is None — using final epoch weights.")
+
+    if not quiet:
+        logger.info(
+            f"Best weights restored | "
+            f"AUPRC_MODS(stopval)={stopper.best_score:.4f}"
+        )
+
+    return model, epoch_log
+
+
+def train_ensemble(
+    model_kwargs: Dict[str, Any],
+    train_loader: DataLoader,
+    stopval_loader: DataLoader,
+    cfg: PipelineConfig,
+    logger: logging.Logger,
+    n_members: int = 5,
+    use_multi_task: bool = False,
+    base_seed: int = 100,
+) -> Tuple[List[HybridModel], List[List[Dict[str, float]]]]:
+    models: List[HybridModel] = []
+    epoch_logs: List[List[Dict[str, float]]] = []
+
+    for i in range(n_members):
+        seed_i = base_seed + i
+        torch.manual_seed(seed_i)
+        np.random.seed(seed_i)
+
+        logger.info(
+            f"  Training ensemble member {i + 1}/{n_members} (seed={seed_i})"
+        )
+        model = HybridModel(**model_kwargs)
+        model, ep_log = train_model(
+            model, train_loader, stopval_loader,
+            cfg, logger,
+            use_multi_task=use_multi_task,
+            quiet=True,
+        )
+        models.append(model)
+        epoch_logs.append(ep_log)
+
+    return models, epoch_logs
+
+
+# =============================================================================
+# 9.  EVALUATION & BOOTSTRAP METRICS (unchanged from original)
+# =============================================================================
+def bootstrap_confidence_interval(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    metric_fn: callable,
+    n_bootstrap: int = 1000,
+    seed: int = 42,
+) -> Tuple[float, float, float]:
+    if len(np.unique(y_true)) < 2:
+        return float("nan"), float("nan"), float("nan")
+
+    rng = np.random.RandomState(seed)
+    scores = []
+    n = len(y_true)
+
+    for _ in range(n_bootstrap):
+        idx = rng.choice(n, n, replace=True)
+        if len(np.unique(y_true[idx])) >= 2:
+            try:
+                scores.append(metric_fn(y_true[idx], y_pred[idx]))
+            except Exception:
+                pass
+
+    if not scores:
+        return float("nan"), float("nan"), float("nan")
+
+    point_estimate = metric_fn(y_true, y_pred)
+    lower = float(np.percentile(scores, 2.5))
+    upper = float(np.percentile(scores, 97.5))
+    return point_estimate, lower, upper
+
+
+def _predict_probs(
+    model: HybridModel, data_loader: DataLoader, device: str
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    model.eval()
+    ym_all, ymo_all, pm_all, pmo_all = [], [], [], []
+
+    with torch.no_grad():
+        for raw_b, dbn_b, stat_b, ym_b, ymo_b in data_loader:
+            raw_b = raw_b.to(device)
+            dbn_b = dbn_b.to(device) if dbn_b is not None else None
+            stat_b = stat_b.to(device)
+
+            logits_m, logits_mo, _ = model(
+                raw_b, dbn_b, stat_b, return_attn=False
+            )
+            ym_all.append(ym_b.numpy())
+            ymo_all.append(ymo_b.numpy())
+            pm_all.append(torch.sigmoid(logits_m).cpu().numpy())
+            pmo_all.append(torch.sigmoid(logits_mo).cpu().numpy())
+
+    return (
+        np.concatenate(ym_all),
+        np.concatenate(ymo_all),
+        np.concatenate(pm_all),
+        np.concatenate(pmo_all),
+    )
+
+
+def evaluate_model(
+    model: HybridModel,
+    data_loader: DataLoader,
+    cfg: PipelineConfig,
+    logger: logging.Logger,
+    label: str = "Hybrid",
+) -> Tuple[Dict[str, str], np.ndarray, np.ndarray]:
+    ym, ymo, pm, pmo = _predict_probs(model, data_loader, cfg.device)
+    return _format_metrics(ym, ymo, pm, pmo, cfg, logger, label)
+
+
+def evaluate_ensemble(
+    models: List[HybridModel],
+    data_loader: DataLoader,
+    cfg: PipelineConfig,
+    logger: logging.Logger,
+    label: str = "Hybrid_Ensemble",
+) -> Tuple[Dict[str, str], np.ndarray, np.ndarray]:
+    all_pm, all_pmo = [], []
+    ym_ref, ymo_ref = None, None
+
+    for model in models:
+        ym, ymo, pm, pmo = _predict_probs(model, data_loader, cfg.device)
+        if ym_ref is None:
+            ym_ref, ymo_ref = ym, ymo
+        all_pm.append(pm)
+        all_pmo.append(pmo)
+
+    pm_mean = np.mean(np.stack(all_pm, axis=0), axis=0)
+    pmo_mean = np.mean(np.stack(all_pmo, axis=0), axis=0)
+
+    return _format_metrics(ym_ref, ymo_ref, pm_mean, pmo_mean, cfg, logger, label)
+
+
+def _format_metrics(
+    ym: np.ndarray, ymo: np.ndarray,
+    pm: np.ndarray, pmo: np.ndarray,
+    cfg: PipelineConfig, logger: logging.Logger, label: str,
+) -> Tuple[Dict[str, str], np.ndarray, np.ndarray]:
+    results: Dict[str, str] = {"model": label}
+
+    for task_name, y_true, y_pred in [
+        ("MODS", ym, pm),
+        ("Mort28d", ymo, pmo),
+    ]:
+        for metric_name, metric_fn in [
+            ("AUROC", roc_auc_score),
+            ("AUPRC", average_precision_score),
+            ("Brier", brier_score_loss),
+        ]:
+            pt, lo, hi = bootstrap_confidence_interval(
+                y_true, y_pred, metric_fn, cfg.n_bootstrap, cfg.seed
+            )
+            results[f"{task_name}_{metric_name}"] = f"{pt:.3f} ({lo:.3f}-{hi:.3f})"
+            logger.info(
+                f"  [{label}] {task_name} {metric_name} = "
+                f"{results[f'{task_name}_{metric_name}']}"
+            )
+
+    return results, pm, pmo
+
+
+def evaluate_classical_baselines(
+    X_train: np.ndarray,
+    X_test: np.ndarray,
+    y_mods_train: np.ndarray,
+    y_mort_train: np.ndarray,
+    y_mods_test: np.ndarray,
+    y_mort_test: np.ndarray,
+    cfg: PipelineConfig,
+    logger: logging.Logger,
+) -> Tuple[List[Dict[str, str]], Dict[str, Any], Optional[np.ndarray], Optional[np.ndarray]]:
+    results: List[Dict[str, str]] = []
+    xgb_mods_pred, xgb_mort_pred = None, None
+    lr_models: Dict[str, Any] = {}
+
+    if HAS_XGB:
+        logger.info("Training XGBoost baseline...")
+        xgb_result = {"model": "XGBoost"}
+
+        for task, y_tr, y_te in [
+            ("MODS", y_mods_train, y_mods_test),
+            ("Mort28d", y_mort_train, y_mort_test),
+        ]:
+            scale_pos_weight = float(
+                (1 - y_tr.mean()) / (y_tr.mean() + 1e-6)
+            )
+            xgb = XGBClassifier(
+                n_estimators=300,
+                max_depth=4,
+                learning_rate=0.05,
+                scale_pos_weight=scale_pos_weight,
+                subsample=0.8,
+                colsample_bytree=0.8,
+                random_state=cfg.seed,
+                eval_metric="logloss",
+                verbosity=0,
+            )
+            xgb.fit(X_train, y_tr)
+            y_pred = xgb.predict_proba(X_test)[:, 1]
+
+            if task == "MODS":
+                xgb_mods_pred = y_pred
+            else:
+                xgb_mort_pred = y_pred
+
+            for mname, fn in [
+                ("AUROC", roc_auc_score),
+                ("AUPRC", average_precision_score),
+            ]:
+                pt, lo, hi = bootstrap_confidence_interval(
+                    y_te, y_pred, fn, cfg.n_bootstrap, cfg.seed
+                )
+                xgb_result[f"{task}_{mname}"] = f"{pt:.3f} ({lo:.3f}-{hi:.3f})"
+                logger.info(
+                    f"  [XGBoost] {task} {mname} = "
+                    f"{xgb_result[f'{task}_{mname}']}"
+                )
+        results.append(xgb_result)
+    else:
+        logger.warning("XGBoost not installed — skipping XGBoost baseline.")
+
+    logger.info("Training Logistic Regression baseline...")
+    lr_result = {"model": "Logistic_Regression"}
+
+    for task, y_tr, y_te in [
+        ("MODS", y_mods_train, y_mods_test),
+        ("Mort28d", y_mort_train, y_mort_test),
+    ]:
+        lr = LogisticRegression(
+            class_weight="balanced",
+            max_iter=2000,
+            C=0.1,
+            solver="lbfgs",
+            random_state=cfg.seed,
+        )
+        lr.fit(X_train, y_tr)
+        y_pred = lr.predict_proba(X_test)[:, 1]
+        lr_models[task] = lr
+
+        for mname, fn in [
+            ("AUROC", roc_auc_score),
+            ("AUPRC", average_precision_score),
+        ]:
+            pt, lo, hi = bootstrap_confidence_interval(
+                y_te, y_pred, fn, cfg.n_bootstrap, cfg.seed
+            )
+            lr_result[f"{task}_{mname}"] = f"{pt:.3f} ({lo:.3f}-{hi:.3f})"
+            logger.info(
+                f"  [LR] {task} {mname} = {lr_result[f'{task}_{mname}']}"
+            )
+    results.append(lr_result)
+
+    return results, lr_models, xgb_mods_pred, xgb_mort_pred
+
+
+def evaluate_severity_baselines(
+    severity_df: pd.DataFrame,
+    meta_test: pd.DataFrame,
+    cfg: PipelineConfig,
+    logger: logging.Logger,
+) -> List[Dict[str, str]]:
+    merged = meta_test.merge(severity_df, on="stay_id", how="left").fillna(0)
+    results = []
+
+    for col, label in [
+        ("sofa_24h", "SOFA_24h"),
+        ("saps2_proxy", "SAPS2_proxy"),
+        ("iss_proxy", "ISS_proxy"),
+    ]:
+        if col not in merged.columns:
+            continue
+
+        y_score = merged[col].values.astype(float)
+        score_range = y_score.max() - y_score.min()
+        y_score_norm = (
+            (y_score - y_score.min()) / (score_range + 1e-6)
+        )
+
+        r = {"model": f"Baseline_{label}"}
+        for task, y_col in [
+            ("MODS", "mods_label"),
+            ("Mort28d", "mortality_28d"),
+        ]:
+            y_true = merged[y_col].values
+            for mname, fn in [
+                ("AUROC", roc_auc_score),
+                ("AUPRC", average_precision_score),
+            ]:
+                pt, lo, hi = bootstrap_confidence_interval(
+                    y_true, y_score_norm, fn, cfg.n_bootstrap, cfg.seed
+                )
+                r[f"{task}_{mname}"] = f"{pt:.3f} ({lo:.3f}-{hi:.3f})"
+                logger.info(
+                    f"  [Baseline_{label}] {task} {mname} = "
+                    f"{r[f'{task}_{mname}']}"
+                )
+        results.append(r)
+
+    return results
+
+
+def decision_curve_analysis(
+    y_true: np.ndarray,
+    model_predictions: Dict[str, Optional[np.ndarray]],
+    thresholds: Optional[np.ndarray] = None,
+) -> pd.DataFrame:
+    if thresholds is None:
+        thresholds = np.linspace(0.01, 0.60, 200)
+
+    n = len(y_true)
+    rows = []
+
+    for pt in thresholds:
+        row = {"threshold": pt}
+        row["treat_all"] = (
+            y_true.mean() - (1 - y_true.mean()) * (pt / (1 - pt + 1e-9))
+        )
+
+        for name, y_pred in model_predictions.items():
+            if y_pred is None:
+                continue
+            tp = np.sum((y_pred >= pt) & (y_true == 1)) / n
+            fp = np.sum((y_pred >= pt) & (y_true == 0)) / n
+            row[name] = tp - fp * (pt / (1 - pt + 1e-9))
+
+        rows.append(row)
+
+    return pd.DataFrame(rows)
+
+
+# =============================================================================
+# 10. VISUALISATION SUITE (unchanged from original)
+# =============================================================================
+def save_figure(fig: plt.Figure, output_dir: Path, stem: str) -> None:
+    for ext in ("png", "pdf"):
+        filepath = output_dir / f"{stem}.{ext}"
+        fig.savefig(filepath, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+
+def plot_roc_curves(
+    model_predictions: Dict[str, Optional[np.ndarray]],
+    y_true: np.ndarray,
+    output_dir: Path,
+    task_name: str = "MODS",
+) -> None:
+    fig, ax = plt.subplots(figsize=(7, 6))
+    ax.plot(
+        [0, 1], [0, 1], color="#CCCCCC", lw=1.5, ls="--",
+        label="Random classifier (AUC = 0.500)"
+    )
+
+    for name, y_pred in model_predictions.items():
+        if y_pred is None or len(np.unique(y_true)) < 2:
+            continue
+        try:
+            fpr, tpr, _ = roc_curve(y_true, y_pred)
+            auc_val = roc_auc_score(y_true, y_pred)
+            fpr_interp = np.linspace(0, 1, 500)
+            tpr_interp = interp1d(
+                fpr, tpr, kind="linear",
+                fill_value=(tpr[0], tpr[-1]), bounds_error=False
+            )(fpr_interp)
+            ax.plot(
+                fpr_interp, tpr_interp,
+                color=PALETTE.get(name, "#333333"), lw=2.2,
+                label=f"{LABELS.get(name, name)} (AUC = {auc_val:.3f})"
+            )
+        except Exception:
+            pass
+
+    ax.set_xlabel("False Positive Rate (1 - Specificity)", fontsize=12)
+    ax.set_ylabel("True Positive Rate (Sensitivity)", fontsize=12)
+    ax.set_title(
+        f"ROC Curves — {task_name} Prediction\n(held-out test set)",
+        fontsize=13, fontweight="bold"
+    )
+    ax.legend(loc="lower right", fontsize=8, framealpha=0.9)
+    ax.set_xlim([0.0, 1.0])
+    ax.set_ylim([0.0, 1.02])
+    ax.set_aspect("equal")
+    sns.despine(ax=ax)
+    save_figure(fig, output_dir, f"fig_roc_{task_name.lower()}")
+
+
+def plot_pr_curves(
+    model_predictions: Dict[str, Optional[np.ndarray]],
+    y_true: np.ndarray,
+    output_dir: Path,
+    task_name: str = "MODS",
+) -> None:
+    fig, ax = plt.subplots(figsize=(7, 6))
+    baseline_rate = y_true.mean()
+    ax.axhline(
+        baseline_rate, color="#CCCCCC", lw=1.5, ls="--",
+        label=f"No-skill classifier (AP = {baseline_rate:.3f})"
+    )
+
+    for name, y_pred in model_predictions.items():
+        if y_pred is None or len(np.unique(y_true)) < 2:
+            continue
+        try:
+            precision, recall, _ = precision_recall_curve(y_true, y_pred)
+            ap_val = average_precision_score(y_true, y_pred)
+
+            if len(recall) >= 3:
+                r_sorted = np.sort(recall)
+                p_interp = interp1d(
+                    recall, precision, kind="linear",
+                    fill_value="extrapolate", bounds_error=False
+                )(r_sorted)
+                ax.plot(
+                    r_sorted, p_interp,
+                    color=PALETTE.get(name, "#333333"), lw=2.2,
+                    label=f"{LABELS.get(name, name)} (AP = {ap_val:.3f})"
+                )
+            else:
+                ax.plot(
+                    recall, precision,
+                    color=PALETTE.get(name, "#333333"), lw=2.2,
+                    label=f"{LABELS.get(name, name)} (AP = {ap_val:.3f})"
+                )
+        except Exception:
+            pass
+
+    ax.set_xlabel("Recall (Sensitivity)", fontsize=12)
+    ax.set_ylabel("Precision (Positive Predictive Value)", fontsize=12)
+    ax.set_title(
+        f"Precision-Recall Curves — {task_name} Prediction\n(held-out test set)",
+        fontsize=13, fontweight="bold"
+    )
+    ax.legend(loc="upper right", fontsize=8, framealpha=0.9)
+    ax.set_xlim([0.0, 1.0])
+    ax.set_ylim([0.0, 1.02])
+    sns.despine(ax=ax)
+    save_figure(fig, output_dir, f"fig_pr_{task_name.lower()}")
+
+
+def plot_calibration_curves(
+    model_predictions: Dict[str, Optional[np.ndarray]],
+    y_true: np.ndarray,
+    output_dir: Path,
+    task_name: str = "MODS",
+) -> None:
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+    ax_cal, ax_dist = axes
+
+    ax_cal.plot(
+        [0, 1], [0, 1], color="#CCCCCC", lw=1.5, ls="--",
+        label="Perfect calibration"
+    )
+
+    for name, y_pred in model_predictions.items():
+        if y_pred is None or len(np.unique(y_true)) < 2:
+            continue
+        try:
+            n_bins = min(5, max(3, len(y_true) // 25))
+            frac_pos, mean_pred = calibration_curve(
+                y_true, y_pred, n_bins=n_bins, strategy="quantile"
+            )
+            brier = brier_score_loss(y_true, y_pred)
+            color = PALETTE.get(name, "#333333")
+
+            ax_cal.plot(
+                mean_pred, frac_pos, marker="o", ms=6, color=color,
+                lw=2.2, label=f"{LABELS.get(name, name)} (Brier = {brier:.3f})"
+            )
+
+            n_per_bin = max(len(y_true) // n_bins, 1)
+            se = np.sqrt(frac_pos * (1 - frac_pos) / n_per_bin + 1e-9)
+            ax_cal.fill_between(
+                mean_pred,
+                np.clip(frac_pos - se, 0, 1),
+                np.clip(frac_pos + se, 0, 1),
+                color=color, alpha=0.12
+            )
+        except Exception:
+            pass
+
+    ax_cal.set_xlabel("Mean Predicted Probability", fontsize=12)
+    ax_cal.set_ylabel("Observed Fraction of Positives", fontsize=12)
+    ax_cal.set_title(
+        f"Calibration — {task_name}\n(held-out test set)",
+        fontweight="bold"
+    )
+    ax_cal.legend(fontsize=7, framealpha=0.9)
+    ax_cal.set_xlim([0, 1])
+    ax_cal.set_ylim([0, 1])
+    sns.despine(ax=ax_cal)
+
+    hybrid_key = "Hybrid"
+    if hybrid_key in model_predictions and model_predictions[hybrid_key] is not None:
+        yp = model_predictions[hybrid_key]
+        for mask, label, color in [
+            (y_true == 0, "True Negative", "#5B9BD5"),
+            (y_true == 1, "True Positive", "#E05C5C"),
+        ]:
+            data = yp[mask]
+            if len(data) < 2:
+                continue
+            bw = max(0.03, np.std(data) * len(data) ** (-0.2))
+            try:
+                kde = gaussian_kde(data, bw_method=bw)
+                x_grid = np.linspace(0, 1, 300)
+                ax_dist.plot(
+                    x_grid, kde(x_grid), color=color, lw=2.5, label=label
+                )
+                ax_dist.fill_between(
+                    x_grid, kde(x_grid), alpha=0.18, color=color
+                )
+            except Exception:
+                ax_dist.hist(
+                    data, bins=20, alpha=0.5, color=color,
+                    label=label, density=True
+                )
+
+        ax_dist.set_xlabel("Predicted Probability", fontsize=12)
+        ax_dist.set_ylabel("Density", fontsize=12)
+        ax_dist.set_title(
+            f"Score Distribution — {task_name}\n(Hybrid model, held-out test set)",
+            fontweight="bold"
+        )
+        ax_dist.legend(fontsize=9, framealpha=0.9)
+        sns.despine(ax=ax_dist)
+
+    plt.tight_layout()
+    save_figure(fig, output_dir, f"fig_calibration_{task_name.lower()}")
+
+
+def plot_decision_curves(
+    dca_dataframe: pd.DataFrame,
+    output_dir: Path,
+    task_name: str = "MODS",
+) -> None:
+    fig, ax = plt.subplots(figsize=(8, 6))
+
+    ax.plot(
+        dca_dataframe["threshold"], dca_dataframe["treat_all"],
+        color="#AAAAAA", lw=1.8, ls="--", label="Treat all patients"
+    )
+    ax.axhline(0, color="#CCCCCC", lw=1.8, ls=":", label="Treat no patients")
+
+    for col in dca_dataframe.columns:
+        if col in ("threshold", "treat_all"):
+            continue
+        y_vals = dca_dataframe[col].values
+        n_pts = len(y_vals)
+        wl = min(21, n_pts // 4 * 2 + 1) if n_pts >= 7 else 3
+        if wl >= 5:
+            try:
+                y_vals = savgol_filter(y_vals, window_length=wl, polyorder=3)
+            except Exception:
+                pass
+
+        ax.plot(
+            dca_dataframe["threshold"], y_vals,
+            color=PALETTE.get(col, "#333333"), lw=2.5,
+            label=LABELS.get(col, col)
+        )
+
+    ax.set_xlabel("Threshold Probability", fontsize=12)
+    ax.set_ylabel("Net Benefit", fontsize=12)
+    ax.set_title(
+        f"Decision Curve Analysis — {task_name}\n(held-out test set)",
+        fontsize=13, fontweight="bold"
+    )
+    ax.set_xlim([0.0, 0.60])
+    ax.set_ylim([-0.05, None])
+    ax.legend(fontsize=8, framealpha=0.9, loc="upper right")
+    ax.xaxis.set_major_locator(mticker.MultipleLocator(0.05))
+    sns.despine(ax=ax)
+    save_figure(fig, output_dir, f"fig_dca_{task_name.lower()}")
+
+
+def plot_results_summary_table(
+    results_dataframe: pd.DataFrame, output_dir: Path
+) -> None:
+    metric_cols = [c for c in results_dataframe.columns if c != "model"]
+    n_rows = len(results_dataframe)
+    n_cols = len(metric_cols) + 1
+
+    fig, ax = plt.subplots(
+        figsize=(max(16, n_cols * 2.2), max(4, n_rows * 0.8 + 1.5))
+    )
+    ax.axis("off")
+
+    col_labels = ["Model"] + [c.replace("_", " ") for c in metric_cols]
+    cell_text = []
+    for _, row in results_dataframe.iterrows():
+        cell_text.append(
+            [str(row["model"])] + [str(row.get(c, "—")) for c in metric_cols]
+        )
+
+    table = ax.table(
+        cellText=cell_text, colLabels=col_labels,
+        cellLoc="center", loc="center"
+    )
+    table.auto_set_font_size(False)
+    table.set_fontsize(8)
+    table.auto_set_column_width(col=list(range(n_cols)))
+
+    for j in range(n_cols):
+        table[(0, j)].set_facecolor("#1F4E79")
+        table[(0, j)].set_text_props(color="white", fontweight="bold")
+
+    for i, (_, row) in enumerate(results_dataframe.iterrows(), start=1):
+        if "Hybrid" in str(row["model"]):
+            for j in range(n_cols):
+                table[(i, j)].set_facecolor("#D6E4F0")
+
+    ax.set_title(
+        "Model Comparison — MODS and 28-Day Mortality\n(all metrics on held-out test set)",
+        fontsize=12, fontweight="bold", pad=20
+    )
+    save_figure(fig, output_dir, "fig_results_summary_table")
+    results_dataframe.to_csv(output_dir / "results_summary.csv", index=False)
+
+
+def plot_training_dynamics(
+    epoch_log: List[Dict[str, float]], output_dir: Path, stem: str = "training_curve"
+) -> None:
+    if not epoch_log:
+        return
+
+    df = pd.DataFrame(epoch_log)
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.5))
+
+    axes[0].plot(
+        df["epoch"], df["auroc_mods"], color="#1F4E79", lw=2,
+        label="MODS AUROC (stop-val)"
+    )
+    axes[0].plot(
+        df["epoch"], df["auroc_mort"], color="#E05C5C", lw=2, ls="--",
+        label="Mortality AUROC (stop-val)"
+    )
+    axes[0].set_xlabel("Epoch")
+    axes[0].set_ylabel("AUROC")
+    axes[0].set_title("Stop-Validation AUROC", fontweight="bold")
+    axes[0].legend(fontsize=8)
+    sns.despine(ax=axes[0])
+
+    axes[1].plot(
+        df["epoch"], df["auprc_mods"], color="#1F4E79", lw=2,
+        label="MODS AUPRC (stop-val)"
+    )
+    axes[1].plot(
+        df["epoch"], df["auprc_mort"], color="#E05C5C", lw=2, ls="--",
+        label="Mortality AUPRC (stop-val)"
+    )
+    axes[1].set_xlabel("Epoch")
+    axes[1].set_ylabel("AUPRC")
+    axes[1].set_title("Stop-Validation AUPRC", fontweight="bold")
+    axes[1].legend(fontsize=8)
+    sns.despine(ax=axes[1])
+
+    axes[2].plot(df["epoch"], df["loss"], color="#6DBFA7", lw=2)
+    axes[2].set_xlabel("Epoch")
+    axes[2].set_ylabel("Loss")
+    axes[2].set_title("Training Loss", fontweight="bold")
+    sns.despine(ax=axes[2])
+
+    plt.tight_layout()
+    save_figure(fig, output_dir, stem)
+
+
+# =============================================================================
+# 11. ATTENTION, SHAP, INTEGRATED GRADIENTS, ABLATION (all unchanged,
+#     but with keyword `return_attn` instead of `return_attention`)
+# =============================================================================
+def plot_attention_heatmaps(
+    models: List[HybridModel],
+    X_dbn_test: np.ndarray,
+    X_raw_test: np.ndarray,
+    X_static_test: np.ndarray,
+    y_mods_test: np.ndarray,
+    cfg: PipelineConfig,
+    output_dir: Path,
+    logger: logging.Logger,
+) -> None:
+    logger.info("Extracting attention profiles (ensemble-averaged)...")
+    att_dir = output_dir / "attention"
+    att_dir.mkdir(parents=True, exist_ok=True)
+
+    all_member_attention = []
+
+    for model in models:
+        model.eval()
+        member_attn = []
+        with torch.no_grad():
+            batch_size = 64
+            for i in range(0, len(X_dbn_test), batch_size):
+                end = min(i + batch_size, len(X_dbn_test))
+                _, _, attn = model(
+                    torch.from_numpy(X_raw_test[i:end]).float().to(cfg.device),
+                    torch.from_numpy(X_dbn_test[i:end]).float().to(cfg.device),
+                    torch.from_numpy(X_static_test[i:end]).float().to(cfg.device),
+                    return_attn=True,   # CORRECTED KEYWORD
+                )
+                if attn is not None:
+                    member_attn.append(attn.cpu().numpy())
+
+        if member_attn:
+            all_member_attention.append(np.concatenate(member_attn, axis=0))
+
+    if not all_member_attention:
+        logger.warning("No attention weights extracted.")
+        return
+
+    all_attn = np.mean(np.stack(all_member_attention, axis=0), axis=0)
+
+    slice_labels = [
+        f"{t * cfg.slice_hours}-{(t + 1) * cfg.slice_hours}h"
+        for t in range(cfg.n_slices)
+    ]
+
+    has_pos = (y_mods_test == 1).any()
+    has_neg = (y_mods_test == 0).any()
+
+    if has_pos and has_neg:
+        pos_mean = all_attn[y_mods_test == 1].mean(axis=0, keepdims=True)
+        neg_mean = all_attn[y_mods_test == 0].mean(axis=0, keepdims=True)
+
+        fig, ax = plt.subplots(figsize=(14, 2.5))
+        sns.heatmap(
+            np.vstack([pos_mean, neg_mean]),
+            ax=ax, cmap="YlOrRd",
+            xticklabels=slice_labels[:all_attn.shape[1]],
+            yticklabels=["MODS+ (mean)", "MODS- (mean)"],
+            annot=True, fmt=".3f", annot_kws={"size": 8},
+            cbar_kws={"label": "Mean Attention Weight"}
+        )
+        ax.set_title(
+            "Aggregate Attention Profile — MODS+ vs MODS-\n"
+            "(ensemble-averaged, held-out test set)",
+            fontweight="bold"
+        )
+        plt.tight_layout()
+        save_figure(fig, att_dir, "attention_mods_pos_vs_neg")
+
+    pd.DataFrame(
+        all_attn,
+        columns=slice_labels[:all_attn.shape[1]]
+    ).assign(mods_label=y_mods_test).to_csv(
+        att_dir / "attention_weights.csv", index=False
+    )
+    logger.info(f"  Attention profiles saved to {att_dir}")
+
+
+def run_shap_analysis(
+    model: HybridModel,
+    X_dbn_train: np.ndarray,
+    X_raw_train: np.ndarray,
+    X_static_train: np.ndarray,
+    X_dbn_test: np.ndarray,
+    X_raw_test: np.ndarray,
+    X_static_test: np.ndarray,
+    cfg: PipelineConfig,
+    phys_var_names: List[str],
+    output_dir: Path,
+    logger: logging.Logger,
+) -> None:
+    if not HAS_SHAP:
+        logger.warning("SHAP not installed — skipping SHAP analysis.")
+        return
+
+    logger.info("Running SHAP analysis (GradientExplainer)...")
+    shap_dir = output_dir / "shap"
+    shap_dir.mkdir(parents=True, exist_ok=True)
+
+    model.eval()
+    model = model.to("cpu")
+
+    N_train = len(X_dbn_train)
+    T_raw = X_raw_train.shape[1]
+    T_dbn = X_dbn_train.shape[1]
+    d_raw = X_raw_train.shape[2]
+    d_dbn = X_dbn_train.shape[2]
+    d_static = X_static_train.shape[1]
+
+    d_raw_flat = T_raw * d_raw
+    d_dbn_flat = T_dbn * d_dbn
+
+    class SHAPWrapper(nn.Module):
+        def __init__(self, base_model: HybridModel):
+            super().__init__()
+            self.base = base_model
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            r = x[:, :d_raw_flat].reshape(x.shape[0], T_raw, d_raw)
+            d = x[:, d_raw_flat:d_raw_flat + d_dbn_flat].reshape(
+                x.shape[0], T_dbn, d_dbn
+            )
+            s = x[:, d_raw_flat + d_dbn_flat:]
+            logits, _, _ = self.base(r, d, s, return_attn=False)
+            return logits.unsqueeze(-1)
+
+    X_train_flat = np.concatenate([
+        X_raw_train.reshape(N_train, -1),
+        X_dbn_train.reshape(N_train, -1),
+        X_static_train,
+    ], axis=1).astype(np.float32)
+
+    X_test_flat = np.concatenate([
+        X_raw_test.reshape(len(X_raw_test), -1),
+        X_dbn_test.reshape(len(X_dbn_test), -1),
+        X_static_test,
+    ], axis=1).astype(np.float32)
+
+    bg_idx = np.random.choice(
+        len(X_train_flat),
+        min(cfg.shap_background_samples, len(X_train_flat)),
+        replace=False
+    )
+    ex_idx = np.random.choice(
+        len(X_test_flat),
+        min(cfg.shap_explain_samples, len(X_test_flat)),
+        replace=False
+    )
+
+    background = torch.from_numpy(X_train_flat[bg_idx]).float()
+    explain_samples = torch.from_numpy(X_test_flat[ex_idx]).float()
+
+    phys = cfg.vital_names + cfg.lab_names
+    interv = cfg.intervention_names
+    raw_names = (
+        [f"t{t+1}_val_{v}" for t in range(T_raw) for v in phys]
+        + [f"t{t+1}_mis_{v}" for t in range(T_raw) for v in phys]
+        + [f"t{t+1}_iv_{v}" for t in range(T_raw) for v in interv]
+        + [f"t{t+1}_roc_{v}" for t in range(T_raw) for v in phys]
+        + [f"t{t+1}_rmin_{v}" for t in range(T_raw) for v in phys]
+        + [f"t{t+1}_rmax_{v}" for t in range(T_raw) for v in phys]
+    )
+
+    n_active_vars = d_dbn // 3
+    active_names = [
+        phys_var_names[i] if i < len(phys_var_names) else f"var{i}"
+        for i in range(n_active_vars)
+    ]
+    dbn_names = (
+        [f"dbn_t{t+1}_pred_{v}" for t in range(T_dbn) for v in active_names]
+        + [f"dbn_t{t+1}_resid_{v}" for t in range(T_dbn) for v in active_names]
+        + [f"dbn_t{t+1}_sigma_{v}" for t in range(T_dbn) for v in active_names]
+    )
+
+    static_feat_names = cfg.static_base + cfg.static_ext
+    static_names = [
+        static_feat_names[i] if i < len(static_feat_names) else f"stat{i}"
+        for i in range(d_static)
+    ]
+
+    all_feature_names = raw_names + dbn_names + static_names
+    total_dim = X_train_flat.shape[1]
+    if len(all_feature_names) < total_dim:
+        all_feature_names += [
+            f"feat_{i}" for i in range(len(all_feature_names), total_dim)
+        ]
+    feature_names = all_feature_names[:total_dim]
+
+    shap_wrapper = SHAPWrapper(model)
+    try:
+        explainer = shap.GradientExplainer(shap_wrapper, background)
+        shap_values = explainer.shap_values(explain_samples)
+
+        if isinstance(shap_values, list):
+            shap_values = np.array(shap_values[0])
+        else:
+            shap_values = np.array(shap_values)
+
+        if shap_values.ndim == 3:
+            shap_values = shap_values[:, :, 0]
+
+        shap_df = pd.DataFrame(
+            shap_values,
+            columns=feature_names[:shap_values.shape[1]]
+        )
+        shap_df.to_csv(shap_dir / "shap_values.csv", index=False)
+
+        mean_abs = shap_df.abs().mean().sort_values(ascending=False).head(25)
+
+        fig, ax = plt.subplots(figsize=(10, 8))
+        colors = []
+        for name in mean_abs.index:
+            if "resid" in name:
+                colors.append("#E05C5C")
+            elif "pred" in name:
+                colors.append("#5B9BD5")
+            else:
+                colors.append("#6DBFA7")
+
+        ax.barh(mean_abs.index[::-1], mean_abs.values[::-1], color=colors[::-1])
+        ax.set_xlabel("Mean |SHAP value|", fontsize=12)
+        ax.set_title(
+            "Global Feature Importance (SHAP)\n"
+            "(held-out test subset, MODS prediction)",
+            fontweight="bold"
+        )
+
+        legend_patches = [
+            mpatches.Patch(color="#E05C5C", label="DBN residual"),
+            mpatches.Patch(color="#5B9BD5", label="DBN prediction"),
+            mpatches.Patch(color="#6DBFA7", label="Raw / Static feature"),
+        ]
+        ax.legend(handles=legend_patches, fontsize=8, loc="lower right")
+        plt.tight_layout()
+        save_figure(fig, shap_dir, "shap_global_importance")
+
+        logger.info("  SHAP analysis complete.")
+
+    except Exception as e:
+        logger.warning(f"SHAP analysis failed: {e}")
+    finally:
+        model = model.to(cfg.device)
+
+
+def run_integrated_gradients(
+    model: HybridModel,
+    X_raw_test: np.ndarray,
+    X_dbn_test: np.ndarray,
+    X_static_test: np.ndarray,
+    y_mods_test: np.ndarray,
+    cfg: PipelineConfig,
+    output_dir: Path,
+    logger: logging.Logger,
+) -> None:
+    logger.info("Computing Integrated Gradients for temporal attribution...")
+    ig_dir = output_dir / "integrated_grad"
+    ig_dir.mkdir(parents=True, exist_ok=True)
+
+    model.eval()
+    model = model.to(cfg.device)
+
+    n_samples = min(100, len(X_raw_test))
+    indices = np.random.choice(len(X_raw_test), n_samples, replace=False)
+
+    X_raw_sub = torch.from_numpy(X_raw_test[indices]).float().to(cfg.device)
+    X_dbn_sub = torch.from_numpy(X_dbn_test[indices]).float().to(cfg.device)
+    X_static_sub = torch.from_numpy(X_static_test[indices]).float().to(cfg.device)
+
+    baseline_raw = torch.zeros_like(X_raw_sub)
+    baseline_dbn = torch.zeros_like(X_dbn_sub)
+    baseline_static = torch.zeros_like(X_static_sub)
+
+    all_attributions = []
+    steps = cfg.integrated_grad_steps
+
+    for alpha in np.linspace(0, 1, steps):
+        interp_raw = baseline_raw + alpha * (X_raw_sub - baseline_raw)
+        interp_dbn = baseline_dbn + alpha * (X_dbn_sub - baseline_dbn)
+        interp_static = baseline_static + alpha * (X_static_sub - baseline_static)
+
+        interp_raw.requires_grad_(True)
+        interp_dbn.requires_grad_(True)
+
+        logits_m, _, _ = model(interp_raw, interp_dbn, interp_static, return_attn=False)
+        grad_raw = torch.autograd.grad(
+            logits_m.sum(), interp_raw, retain_graph=True
+        )[0]
+
+        all_attributions.append(grad_raw.detach().cpu().numpy())
+
+    avg_grad = np.mean(np.stack(all_attributions, axis=0), axis=0)
+    ig_attributions = avg_grad * (
+        X_raw_sub.cpu().numpy() - baseline_raw.cpu().numpy()
+    )
+
+    time_importance = np.abs(ig_attributions).mean(axis=(0, 2))
+
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+
+    time_labels = [
+        f"{t * cfg.slice_hours}h" for t in range(cfg.n_slices)
+    ]
+    axes[0].bar(
+        range(len(time_importance)), time_importance,
+        color="#1F4E79", edgecolor="white", linewidth=0.5
+    )
+    axes[0].set_xticks(range(len(time_importance)))
+    axes[0].set_xticklabels(time_labels, rotation=45, ha="right")
+    axes[0].set_xlabel("Time Window", fontsize=12)
+    axes[0].set_ylabel("Mean |Attribution|", fontsize=12)
+    axes[0].set_title(
+        "Temporal Attribution (Integrated Gradients)\nAll test samples",
+        fontweight="bold"
+    )
+    sns.despine(ax=axes[0])
+
+    mods_pos_mask = y_mods_test[indices] == 1
+    mods_neg_mask = y_mods_test[indices] == 0
+
+    if mods_pos_mask.any() and mods_neg_mask.any():
+        pos_importance = np.abs(ig_attributions[mods_pos_mask]).mean(axis=(0, 2))
+        neg_importance = np.abs(ig_attributions[mods_neg_mask]).mean(axis=(0, 2))
+
+        x = np.arange(len(time_importance))
+        width = 0.35
+        axes[1].bar(
+            x - width / 2, pos_importance, width,
+            color="#E05C5C", label="MODS+", edgecolor="white"
+        )
+        axes[1].bar(
+            x + width / 2, neg_importance, width,
+            color="#5B9BD5", label="MODS-", edgecolor="white"
+        )
+        axes[1].set_xticks(x)
+        axes[1].set_xticklabels(time_labels, rotation=45, ha="right")
+        axes[1].set_xlabel("Time Window", fontsize=12)
+        axes[1].set_ylabel("Mean |Attribution|", fontsize=12)
+        axes[1].set_title(
+            "Temporal Attribution — MODS+ vs MODS-",
+            fontweight="bold"
+        )
+        axes[1].legend(fontsize=10)
+        sns.despine(ax=axes[1])
+
+    plt.tight_layout()
+    save_figure(fig, ig_dir, "integrated_gradients_temporal")
+
+    pd.DataFrame(
+        time_importance.reshape(1, -1),
+        columns=time_labels
+    ).to_csv(ig_dir / "temporal_attributions.csv", index=False)
+
+    logger.info("  Integrated Gradients analysis complete.")
+
+
+# -----------------------------------------------------------------------------
+# Ablation Study (unchanged, uses new config & model)
+# -----------------------------------------------------------------------------
+def run_single_ablation(
+    ablation_name: str,
+    X_raw_train: np.ndarray,
+    X_dbn_train: np.ndarray,
+    X_static_train: np.ndarray,
+    X_raw_sv: np.ndarray,
+    X_dbn_sv: np.ndarray,
+    X_static_sv: np.ndarray,
+    X_raw_test: np.ndarray,
+    X_dbn_test: np.ndarray,
+    X_static_test: np.ndarray,
+    y_mods_train: np.ndarray,
+    y_mort_train: np.ndarray,
+    y_mods_sv: np.ndarray,
+    y_mort_sv: np.ndarray,
+    y_mods_test: np.ndarray,
+    y_mort_test: np.ndarray,
+    cfg: PipelineConfig,
+    logger: logging.Logger,
+    output_dir: Path,
+) -> Dict[str, Any]:
+    logger.info(f"\n{'='*50}\nAblation: {ablation_name}\n{'='*50}")
+
+    use_dbn = "No_DBN" not in ablation_name
+    use_gate = "No_Gate" not in ablation_name
+    use_multi_task = "No_MultiTask" not in ablation_name
+
+    d_raw = X_raw_train.shape[-1]
+    d_dbn = X_dbn_train.shape[-1] if use_dbn else 1
+    n_static = X_static_train.shape[-1]
+
+    Xs_tr_use = X_static_train if "No_Static" not in ablation_name else np.zeros_like(X_static_train)
+    Xs_sv_use = X_static_sv if "No_Static" not in ablation_name else np.zeros_like(X_static_sv)
+    Xs_te_use = X_static_test if "No_Static" not in ablation_name else np.zeros_like(X_static_test)
+
+    model_kwargs = dict(
+        d_raw=d_raw, d_dbn=d_dbn, n_static=n_static,
+        cfg=cfg, use_dbn=use_dbn, use_gate=use_gate,
+    )
+
+    ds_train = MODSDataset(X_raw_train, X_dbn_train, Xs_tr_use, y_mods_train, y_mort_train)
+    ds_sv = MODSDataset(X_raw_sv, X_dbn_sv, Xs_sv_use, y_mods_sv, y_mort_sv)
+    ds_test = MODSDataset(X_raw_test, X_dbn_test, Xs_te_use, y_mods_test, y_mort_test)
+
+    n_pos = y_mods_train.sum()
+    n_neg = len(y_mods_train) - n_pos
+    sample_weights = np.where(
+        y_mods_train == 1,
+        1.0 / (n_pos + 1e-6),
+        1.0 / (n_neg + 1e-6),
+    )
+    sampler = WeightedRandomSampler(
+        torch.from_numpy(sample_weights).float(),
+        len(sample_weights),
+        replacement=True,
+    )
+
+    dl_train = DataLoader(ds_train, batch_size=cfg.batch_size, sampler=sampler, num_workers=0)
+    dl_sv = DataLoader(ds_sv, batch_size=64, shuffle=False, num_workers=0)
+    dl_test = DataLoader(ds_test, batch_size=64, shuffle=False, num_workers=0)
+
+    models, epoch_logs = train_ensemble(
+        model_kwargs, dl_train, dl_sv, cfg, logger,
+        n_members=cfg.n_ensemble_ablation,
+        use_multi_task=use_multi_task,
+        base_seed=2000,
+    )
+
+    results, pred_mods, pred_mort = evaluate_ensemble(
+        models, dl_test, cfg, logger, label=ablation_name
+    )
+
+    torch.save(models[0].state_dict(), output_dir / f"{ablation_name}_model_seed0.pt")
+    pd.DataFrame(epoch_logs[0]).to_csv(
+        output_dir / f"{ablation_name}_epoch_log_seed0.csv", index=False
+    )
+
+    return {
+        "name": ablation_name,
+        "metrics": results,
+        "pred_mods": pred_mods,
+        "pred_mort": pred_mort,
+        "epoch_log": epoch_logs[0],
+    }
+
+
+def run_ablation_study(
+    X_raw_train: np.ndarray,
+    X_dbn_train: np.ndarray,
+    X_static_train: np.ndarray,
+    X_raw_sv: np.ndarray,
+    X_dbn_sv: np.ndarray,
+    X_static_sv: np.ndarray,
+    X_raw_test: np.ndarray,
+    X_dbn_test: np.ndarray,
+    X_static_test: np.ndarray,
+    y_mods_train: np.ndarray,
+    y_mort_train: np.ndarray,
+    y_mods_sv: np.ndarray,
+    y_mort_sv: np.ndarray,
+    y_mods_test: np.ndarray,
+    y_mort_test: np.ndarray,
+    cfg: PipelineConfig,
+    logger: logging.Logger,
+    output_dir: Path,
+) -> pd.DataFrame:
+    ablation_names = [
+        "Full_Model", "No_DBN", "No_Static", "No_MultiTask", "No_Gate"
+    ]
+    ablation_dir = output_dir / "ablations"
+    ablation_dir.mkdir(parents=True, exist_ok=True)
+
+    all_results = []
+    for name in ablation_names:
+        result = run_single_ablation(
+            name,
+            X_raw_train, X_dbn_train, X_static_train,
+            X_raw_sv, X_dbn_sv, X_static_sv,
+            X_raw_test, X_dbn_test, X_static_test,
+            y_mods_train, y_mort_train,
+            y_mods_sv, y_mort_sv,
+            y_mods_test, y_mort_test,
+            cfg, logger, ablation_dir,
+        )
+        all_results.append(result)
+
+    summary_rows = []
+    for r in all_results:
+        row = {"Model": r["name"]}
+        for task in ["MODS", "Mort28d"]:
+            for metric in ["AUROC", "AUPRC", "Brier"]:
+                key = f"{task}_{metric}"
+                row[f"{task}_{metric}"] = r["metrics"].get(key, "N/A")
+        summary_rows.append(row)
+
+    df_summary = pd.DataFrame(summary_rows)
+    df_summary.to_csv(output_dir / "ablation_summary.csv", index=False)
+    logger.info(f"\nAblation Summary (held-out test set):\n{df_summary.to_string()}")
+
+    return df_summary
+
+
+# =============================================================================
+# 12. MAIN PIPELINE ORCHESTRATOR
+# =============================================================================
+def main():
+    output_root = Path("outputs/pipeline")
+    output_root.mkdir(parents=True, exist_ok=True)
+
+    for subdir in [
+        "figures", "logs", "models", "shap", "attention",
+        "integrated_grad", "ablations",
+    ]:
+        (output_root / subdir).mkdir(parents=True, exist_ok=True)
+
+    logger = setup_logging(output_root)
+    logger.info("=" * 70)
+    logger.info("  Enhanced Hybrid DBN-Transformer Pipeline")
+    logger.info("  MODS & 28-Day Mortality Prediction in Trauma Patients")
+    logger.info("=" * 70)
+
+    cfg = PipelineConfig()
+    logger.info(f"Configuration: {cfg}")
+
+    np.random.seed(cfg.seed)
+    torch.manual_seed(cfg.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(cfg.seed)
+
+    # ---- 1. Data Loading ----
+    loader = MIMICDataLoader(cfg, logger)
+    tables = loader.load_all()
+    cohort = loader.build_cohort(tables)
+
+    # ---- 2. Feature Engineering ----
+    fe = FeatureEngineer(cfg, logger)
+    events = fe.build_events(tables, cohort)
+    cohort = fe.compute_mods(events, cohort)
+    interventions = fe.build_interventions(tables, cohort)
+    static_ext = fe.build_extended_static(tables, cohort, events=events)
+    severity_df = fe.compute_severity_baselines(events, cohort)
+
+    # ---- 3. Three-Way Chronological Split ----
+    c_train, c_sv, c_test = split_cohort_three_way(
+        cohort, cfg.train_frac, cfg.stopval_frac, logger=logger
+    )
+
+    def filter_df(df, sids):
+        return df[df["stay_id"].isin(sids)].reset_index(drop=True)
+
+    sids_train = set(c_train["stay_id"].astype(int))
+    sids_sv = set(c_sv["stay_id"].astype(int))
+    sids_test = set(c_test["stay_id"].astype(int))
+
+    # ---- 4. Build Tensors (statistics fit on TRAIN ONLY) ----
+    Xt_train, Xs_train, meta_train = fe.build_tensor(
+        c_train,
+        filter_df(events, sids_train),
+        filter_df(interventions, sids_train),
+        filter_df(static_ext, sids_train),
+        fit=True,
+    )
+    Xt_sv, Xs_sv, meta_sv = fe.build_tensor(
+        c_sv,
+        filter_df(events, sids_sv),
+        filter_df(interventions, sids_sv),
+        filter_df(static_ext, sids_sv),
+        fit=False,
+    )
+    Xt_test, Xs_test, meta_test = fe.build_tensor(
+        c_test,
+        filter_df(events, sids_test),
+        filter_df(interventions, sids_test),
+        filter_df(static_ext, sids_test),
+        fit=False,
+    )
+
+    y_mods_train = meta_train["mods_label"].values.astype(np.float32)
+    y_mort_train = meta_train["mortality_28d"].values.astype(np.float32)
+    y_mods_sv = meta_sv["mods_label"].values.astype(np.float32)
+    y_mort_sv = meta_sv["mortality_28d"].values.astype(np.float32)
+    y_mods_test = meta_test["mods_label"].values.astype(np.float32)
+    y_mort_test = meta_test["mortality_28d"].values.astype(np.float32)
+
+    # ---- 5. Dynamic Bayesian Network (original) ----
+    phys_vars = cfg.phys_names
+    dbn = LinearGaussianDBN(cfg, logger)
+    dbn.fit(Xt_train, phys_vars)
+    nmae_train = dbn.validate(Xt_train, label="train, in-sample")
+    nmae_test = dbn.validate(Xt_test, label="test, held-out")
+    dbn.select_informative_vars(Xt_train, y_mods_train)
+
+    X_dbn_train = dbn.extract_features(Xt_train)
+    X_dbn_sv = dbn.extract_features(Xt_sv)
+    X_dbn_test = dbn.extract_features(Xt_test)
+    logger.info(f"DBN features: {X_dbn_train.shape} | Raw features: {Xt_train.shape}")
+
+    # ---- 6. Classical Baselines ----
+    flat_train = np.concatenate([
+        Xt_train.reshape(len(Xt_train), -1),
+        X_dbn_train.reshape(len(X_dbn_train), -1),
+        Xs_train,
+    ], axis=1)
+    flat_test = np.concatenate([
+        Xt_test.reshape(len(Xt_test), -1),
+        X_dbn_test.reshape(len(X_dbn_test), -1),
+        Xs_test,
+    ], axis=1)
+
+    baseline_results, lr_models, xgb_mods_pred, xgb_mort_pred = evaluate_classical_baselines(
+        flat_train, flat_test,
+        y_mods_train, y_mort_train,
+        y_mods_test, y_mort_test,
+        cfg, logger,
+    )
+
+    severity_results = evaluate_severity_baselines(
+        severity_df[severity_df["stay_id"].isin(sids_test)],
+        meta_test, cfg, logger,
+    )
+
+    n_active = len(dbn.active_vars) if dbn.active_vars else len(phys_vars)
+    dbn_residuals = X_dbn_test[:, :, n_active:2 * n_active]
+    dbn_risk_score = np.abs(dbn_residuals).mean(axis=(1, 2))
+    risk_range = dbn_risk_score.max() - dbn_risk_score.min()
+    dbn_risk_score = (dbn_risk_score - dbn_risk_score.min()) / (risk_range + 1e-6)
+
+    # ---- 7. Hybrid Model Training (Ensemble) ----
+    d_raw, d_dbn, n_static = Xt_train.shape[-1], X_dbn_train.shape[-1], Xs_train.shape[-1]
+    model_kwargs = dict(
+        d_raw=d_raw, d_dbn=d_dbn, n_static=n_static,
+        cfg=cfg, use_dbn=True, use_gate=True,
+    )
+
+    ds_train = MODSDataset(Xt_train, X_dbn_train, Xs_train, y_mods_train, y_mort_train)
+    ds_sv = MODSDataset(Xt_sv, X_dbn_sv, Xs_sv, y_mods_sv, y_mort_sv)
+    ds_test = MODSDataset(Xt_test, X_dbn_test, Xs_test, y_mods_test, y_mort_test)
+
+    n_pos = y_mods_train.sum()
+    n_neg = len(y_mods_train) - n_pos
+    sample_weights = np.where(
+        y_mods_train == 1,
+        1.0 / (n_pos + 1e-6),
+        1.0 / (n_neg + 1e-6),
+    )
+    sampler = WeightedRandomSampler(
+        torch.from_numpy(sample_weights).float(),
+        len(sample_weights),
+        replacement=True,
+    )
+
+    dl_train = DataLoader(ds_train, batch_size=cfg.batch_size, sampler=sampler, num_workers=0)
+    dl_sv = DataLoader(ds_sv, batch_size=64, shuffle=False, num_workers=0)
+    dl_test = DataLoader(ds_test, batch_size=64, shuffle=False, num_workers=0)
+
+    logger.info(f"Training Hybrid model ensemble (n_members={cfg.n_ensemble_main})...")
+    ensemble_models, ensemble_epoch_logs = train_ensemble(
+        model_kwargs, dl_train, dl_sv, cfg, logger,
+        n_members=cfg.n_ensemble_main,
+        use_multi_task=cfg.use_multi_task,  # False by default
+        base_seed=100,
+    )
+
+    # ---- 8. Final Evaluation on Held-Out Test Set ----
+    logger.info("\n" + "=" * 50)
+    logger.info("FINAL EVALUATION ON HELD-OUT TEST SET")
+    logger.info("=" * 50)
+
+    hybrid_results, p_hyb_mods, p_hyb_mort = evaluate_ensemble(
+        ensemble_models, dl_test, cfg, logger, label="Hybrid"
+    )
+    single_results, _, _ = evaluate_model(
+        ensemble_models[0], dl_test, cfg, logger, label="Hybrid_SingleSeed"
+    )
+
+    # ---- 9. Decision Curve Analysis ----
+    p_lr_mods = lr_models["MODS"].predict_proba(flat_test)[:, 1]
+    p_lr_mort = lr_models["Mort28d"].predict_proba(flat_test)[:, 1]
+
+    dca_mods = decision_curve_analysis(y_mods_test, {
+        "Hybrid": p_hyb_mods,
+        "XGBoost": xgb_mods_pred,
+        "Logistic_Regression": p_lr_mods,
+        "Standalone_DBN_risk": dbn_risk_score,
+    })
+    dca_mort = decision_curve_analysis(y_mort_test, {
+        "Hybrid": p_hyb_mort,
+        "XGBoost": xgb_mort_pred,
+        "Logistic_Regression": p_lr_mort,
+    })
+
+    # ---- 10. Generate All Figures ----
+    logger.info("\nGenerating figures...")
+    fig_dir = output_root / "figures"
+
+    plot_training_dynamics(ensemble_epoch_logs[0], fig_dir, "training_curve_seed0")
+
+    mods_preds = {
+        "Hybrid": p_hyb_mods,
+        "XGBoost": xgb_mods_pred,
+        "Logistic_Regression": p_lr_mods,
+        "Standalone_DBN_risk": dbn_risk_score,
+    }
+    mort_preds = {
+        "Hybrid": p_hyb_mort,
+        "XGBoost": xgb_mort_pred,
+        "Logistic_Regression": p_lr_mort,
+    }
+
+    for task, preds, y_true in [
+        ("MODS", mods_preds, y_mods_test),
+        ("Mortality", mort_preds, y_mort_test),
+    ]:
+        plot_roc_curves(preds, y_true, fig_dir, task)
+        plot_pr_curves(preds, y_true, fig_dir, task)
+        plot_calibration_curves(preds, y_true, fig_dir, task)
+
+    plot_decision_curves(dca_mods, fig_dir, "MODS")
+    plot_decision_curves(dca_mort, fig_dir, "Mortality")
+
+    plot_attention_heatmaps(
+        ensemble_models, X_dbn_test, Xt_test, Xs_test,
+        y_mods_test, cfg, output_root, logger,
+    )
+    run_shap_analysis(
+        ensemble_models[0],
+        X_dbn_train, Xt_train, Xs_train,
+        X_dbn_test, Xt_test, Xs_test,
+        cfg, phys_vars, output_root, logger,
+    )
+    run_integrated_gradients(
+        ensemble_models[0],
+        Xt_test, X_dbn_test, Xs_test,
+        y_mods_test, cfg, output_root, logger,
+    )
+
+    # ---- 11. Ablation Study ----
+    logger.info("\nRunning ablation study...")
+    ablation_df = run_ablation_study(
+        Xt_train, X_dbn_train, Xs_train,
+        Xt_sv, X_dbn_sv, Xs_sv,
+        Xt_test, X_dbn_test, Xs_test,
+        y_mods_train, y_mort_train,
+        y_mods_sv, y_mort_sv,
+        y_mods_test, y_mort_test,
+        cfg, logger, output_root,
+    )
+
+    # ---- 12. Compile and Save Results ----
+    all_results_df = pd.DataFrame(
+        [hybrid_results, single_results] + baseline_results + severity_results
+    )
+    all_results_df.to_csv(output_root / "final_results.csv", index=False)
+    plot_results_summary_table(all_results_df, fig_dir)
+
+    dca_mods.to_csv(output_root / "dca_mods.csv", index=False)
+    dca_mort.to_csv(output_root / "dca_mortality.csv", index=False)
+
+    meta_test.to_csv(output_root / "test_metadata.csv", index=False)
+    pd.DataFrame({
+        "stay_id": meta_test["stay_id"].values,
+        "mods_label": y_mods_test,
+        "mods_pred_ensemble": p_hyb_mods,
+        "mortality_label": y_mort_test,
+        "mortality_pred_ensemble": p_hyb_mort,
+    }).to_csv(output_root / "test_predictions.csv", index=False)
+
+    for i, m in enumerate(ensemble_models):
+        torch.save(m.state_dict(), output_root / "models" / f"hybrid_model_ensemble_seed{i}.pt")
+
+    with open(output_root / "dbn_nmae_summary.json", "w") as f:
+        json.dump({
+            "nmae_train_in_sample": nmae_train,
+            "nmae_test_held_out": nmae_test,
+        }, f, indent=2)
+
+    with open(output_root / "cohort_summary.json", "w") as f:
+        json.dump({
+            "n_total_after_all_filters": int(len(cohort)),
+            "n_train": int(len(c_train)),
+            "n_stopval": int(len(c_sv)),
+            "n_test": int(len(c_test)),
+        }, f, indent=2)
+
+    logger.info("\n" + "=" * 70)
+    logger.info("  PIPELINE COMPLETED SUCCESSFULLY")
+    logger.info(f"  All outputs saved to: {output_root.resolve()}")
+    logger.info("=" * 70)
+
+    return ensemble_models, dbn, fe
+
+
+if __name__ == "__main__":
+    main()
