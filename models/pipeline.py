@@ -11,7 +11,7 @@ in Trauma Patients". It combines a Linear-Gaussian Dynamic Bayesian Network
 (LG-DBN) with a dual-stream Transformer encoder and multi-task learning.
 
 Key methodological properties:
-    1. Three-way chronological split (train / early-stopping-val / test).
+    1. Three-way split by de-identified admission year (train / early-stopping-val / test).
        The test set is never used for parameter fitting, checkpoint
        selection, or hyperparameter choices — it is scored exactly once.
     2. DBN nMAE is reported on BOTH the training set (in-sample fit)
@@ -219,7 +219,7 @@ class PipelineConfig:
         )
     )
 
-    # ---- Chronological three-way split fractions ----
+    # ---- Three-way split by de-identified admission year fractions ----
     train_frac: float = 0.70
     stopval_frac: float = 0.15
     # test_frac is implied: 1 - train_frac - stopval_frac
@@ -1438,7 +1438,7 @@ class FeatureEngineer:
 
 
 # =============================================================================
-# 5.  THREE-WAY CHRONOLOGICAL SPLIT
+# 5.  THREE-WAY SPLIT BY DE-IDENTIFIED ADMISSION YEAR
 # =============================================================================
 def split_cohort_three_way(
     df: pd.DataFrame,
@@ -1447,7 +1447,7 @@ def split_cohort_three_way(
     logger: Optional[logging.Logger] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
-    Chronological split by ICU admission year.
+    Split by de-identified ICU admission year.
 
     The split ensures that:
         - The training set contains the earliest admissions.
@@ -1478,7 +1478,7 @@ def split_cohort_three_way(
 
     if logger:
         logger.info(
-            f"Chronological 3-way split: "
+            f"Split by de-identified admission year: "
             f"Train={len(train)} ({len(train) / n_total:.1%}) | "
             f"Stop-Val={len(stopval)} ({len(stopval) / n_total:.1%}) | "
             f"Test={len(test)} ({len(test) / n_total:.1%})"
@@ -3592,7 +3592,7 @@ def main():
     static_ext = fe.build_extended_static(tables, cohort, events=events)
     severity_df = fe.compute_severity_baselines(events, cohort)
 
-    # ---- 3. Three-Way Chronological Split ----
+    # ---- 3. Three-Way Split by De-Identified Admission Year ----
     c_train, c_sv, c_test = split_cohort_three_way(
         cohort, cfg.train_frac, cfg.stopval_frac, logger=logger
     )

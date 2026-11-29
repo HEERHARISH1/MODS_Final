@@ -1,21 +1,21 @@
-# Hybrid DBN-Transformer for Early Prediction of MODS & 28-Day Mortality
+# Multi-Task Temporal Learning for Early Prediction of MODS in Trauma ICU Patients
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-ee4c2c.svg)](https://pytorch.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![MIMIC-IV](https://img.shields.io/badge/Dataset-MIMIC--IV_v2.2-lightgrey.svg)](https://physionet.org/content/mimiciv/2.2/)
 
 Official code repository for the research paper:
-> **"Hybrid Dynamic Bayesian Network–Transformer for Early Prediction of Multiple Organ Dysfunction Syndrome and 28-Day Mortality in Critically Ill Patients"**
+> **"Multi-Task Temporal Learning for Early Prediction of Multiple Organ Dysfunction Syndrome in Trauma ICU Patients"**
 
 ---
 
 ## 📌 Overview
 
-Multiple Organ Dysfunction Syndrome (MODS) is a leading cause of morbidity and mortality in Intensive Care Units (ICUs). This framework combines:
-1. **Linear-Gaussian Dynamic Bayesian Network (LG-DBN):** Models multi-organ causal transition dynamics and inter-variable physiological dependencies across 4-hour temporal slices.
-2. **Dual-Stream Temporal Transformer:** Captures long-range non-linear physiological trajectories using multi-head self-attention, feature-wise attention, and static risk gating (2 Transformer layers, dropout 0.20, weight decay $3 \times 10^{-4}$, early stopping patience 35).
-3. **Multi-Task & Focal Loss Optimization:** Jointly predicts post-48h MODS onset and 28-day in-hospital mortality with adaptive focal loss ($\gamma=2$, $\alpha=0.75$).
+Multiple organ dysfunction syndrome (MODS) is a major cause of adverse outcomes in critically injured trauma patients. This repository predicts MODS (ICU days 2–7) from the first 48 hours of ICU data, with 28-day mortality as an auxiliary task. The framework combines:
+1. **Linear-Gaussian Dynamic Bayesian Network (LG-DBN):** models transitions between 4-hour slices for 20 physiological variables; its predictions and residuals form an additional input stream.
+2. **Dual-stream Transformer with gated fusion:** separate Transformer encoders for the raw time series and the DBN features, an MLP for static features, and a learned sigmoid gate (2 Transformer layers, dropout 0.20, weight decay 3×10⁻⁴, early-stopping patience 35).
+3. **Multi-task focal loss:** a MODS head and an auxiliary mortality head trained with focal loss (γ = 2, α = 0.75); five-seed ensemble.
 
 ---
 
@@ -61,7 +61,7 @@ In strict adherence to the **PhysioNet Credentialed Health Data Use Agreement (D
 ├── models/
 │   ├── __init__.py
 │   └── pipeline.py             # Complete Hybrid DBN-Transformer implementation
-├── figures/                    # Publication figures
+├── figures/                    # Generated when the pipeline runs (written to outputs/pipeline/)
 ├── results/                    # Benchmark metrics
 │   └── results.csv             # Evaluation performance summary (Table I)
 ├── utils/
@@ -69,6 +69,7 @@ In strict adherence to the **PhysioNet Credentialed Health Data Use Agreement (D
 │   └── logging_utils.py        # Logging configuration
 ├── run_pipeline.py             # Top-level execution entrypoint
 ├── requirements.txt            # Python dependencies
+├── LICENSE                     # MIT License
 └── README.md
 ```
 
