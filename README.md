@@ -21,18 +21,22 @@ Multiple Organ Dysfunction Syndrome (MODS) is a leading cause of morbidity and m
 
 ## 📊 Key Results
 
-Evaluated on the held-out test cohort from MIMIC-IV v2.2 using a 3-way split by de-identified admission year (train / early-stopping-val / test):
+Held-out test set (n = 92; 16 MODS events, 6 deaths) from MIMIC-IV v2.2, using a three-way split by de-identified admission year (train 430 / early-stopping validation 92 / test 92). Values are point estimates with 95% bootstrap confidence intervals (1,000 resamples). Mortality results are based on 6 events and are exploratory.
 
-| Model | MODS AUROC | MODS AUPRC | Mort-28d AUROC |
-| :--- | :---: | :---: | :---: |
-| **Hybrid DBN-Transformer (Ours)** | **0.854** | **0.588** | **0.750** |
-| XGBoost Baseline | 0.812 | 0.521 | 0.710 |
-| Standalone DBN | 0.785 | 0.462 | 0.692 |
-| Logistic Regression | 0.748 | 0.415 | 0.680 |
-| SOFA-24h (Clinical Baseline) | 0.500 | 0.155 | 0.500 |
-| ISS Proxy | 0.489 | 0.245 | 0.410 |
+| Model | MODS AUROC | MODS AUPRC | MODS Brier | Mort-28d AUROC | Mort-28d AUPRC | Mort-28d Brier |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Hybrid DBN-Transformer (ours, 5 seeds)** | **0.854** (0.754–0.936) | **0.588** (0.384–0.807) | **0.129** | **0.750** (0.522–0.904) | **0.156** (0.054–0.411) | **0.085** |
+| Hybrid (single seed) | 0.845 (0.760–0.923) | 0.482 (0.312–0.734) | 0.138 | 0.417 (0.183–0.652) | 0.064 (0.026–0.155) | 0.119 |
+| XGBoost | 0.894 (0.814–0.959) | 0.669 (0.459–0.870) | 0.101 | 0.758 (0.543–0.915) | 0.174 (0.057–0.450) | 0.062 |
+| Logistic Regression | 0.789 (0.685–0.892) | 0.511 (0.299–0.756) | 0.178 | 0.657 (0.417–0.866) | 0.126 (0.040–0.335) | 0.094 |
+| Standalone DBN residual score | 0.801 | 0.428 | 0.138 | — | — | — |
+| ISS proxy | 0.485 (0.342–0.634) | 0.272 (0.114–0.451) | — | 0.386 (0.236–0.559) | 0.059 (0.022–0.117) | — |
+| SOFA-24h* | 0.500 (0.500–0.500) | 0.174 (0.098–0.250) | — | 0.500 (0.500–0.500) | 0.065 (0.022–0.120) | — |
+| No skill (prevalence) | 0.500 | 0.174 | 0.144 | 0.500 | 0.065 | 0.061 |
 
-*Evaluation figures (ROC, PR curves, Calibration, Decision Curve Analysis, Attention Maps, and Global SHAP attribution) are available in the [`figures/`](figures/) directory.*
+\*Near-constant in this cohort; reported for completeness only.
+
+XGBoost achieved higher point estimates than the hybrid model, with overlapping confidence intervals. See the paper for calibration, decision-curve and ablation results.
 
 ---
 
@@ -57,16 +61,9 @@ In strict adherence to the **PhysioNet Credentialed Health Data Use Agreement (D
 ├── models/
 │   ├── __init__.py
 │   └── pipeline.py             # Complete Hybrid DBN-Transformer implementation
-├── figures/                    # Publication figures (PDF & PNG)
-│   ├── fig_roc_mods.png
-│   ├── fig_calibration_mods.png
-│   ├── fig_dca_mods.png
-│   ├── shap_global.png
-│   └── attn_aggregate.png
-├── results/                    # Benchmark metrics & DCA curves
-│   ├── results.csv
-│   ├── dca_mods.csv
-│   └── dca_mortality.csv
+├── figures/                    # Publication figures
+├── results/                    # Benchmark metrics
+│   └── results.csv             # Evaluation performance summary (Table I)
 ├── utils/
 │   ├── __init__.py
 │   └── logging_utils.py        # Logging configuration
