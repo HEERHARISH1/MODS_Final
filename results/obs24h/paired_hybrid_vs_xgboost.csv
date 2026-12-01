@@ -1,0 +1,5 @@
+Comparison,Task,Metric,Delta,CI95,p_bootstrap
+Hybrid - XGBoost,MODS,AUROC,0.0137,-0.040 to +0.070,0.628
+Hybrid - XGBoost,MODS,AUPRC,0.0318,-0.071 to +0.142,0.52
+Hybrid - XGBoost,Mort28d,AUROC,0.0329,-0.165 to +0.271,0.8501
+Hybrid - XGBoost,Mort28d,AUPRC,-0.0162,-0.179 to +0.074,0.6777

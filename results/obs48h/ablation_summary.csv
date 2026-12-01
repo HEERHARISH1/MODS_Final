@@ -1,0 +1,7 @@
+Variant,use_dbn,use_multi_task,use_static,use_gate,n_seeds,MODS_AUROC_ensemble,MODS_AUPRC_ensemble,MODS_Brier_ensemble,Mort28d_AUROC_ensemble,Mort28d_AUPRC_ensemble,Mort28d_Brier_ensemble,MODS_AUROC_per_seed_mean_sd,MODS_AUPRC_per_seed_mean_sd
+Full_Model,1,1,1,1,5,0.733 (0.554-0.892),0.424 (0.235-0.758),0.291 (0.254-0.328),0.439 (0.214-0.650),0.060 (0.030-0.176),0.116 (0.096-0.149),0.699 +/- 0.051,0.416 +/- 0.049
+No_DBN,0,1,1,1,5,0.719 (0.555-0.872),0.396 (0.217-0.705),0.298 (0.261-0.334),0.524 (0.350-0.691),0.069 (0.037-0.200),0.123 (0.106-0.152),0.660 +/- 0.099,0.439 +/- 0.067
+No_MultiTask,1,0,1,1,5,0.696 (0.491-0.871),0.421 (0.218-0.753),0.208 (0.163-0.256),N/A (mortality head not trained),N/A (mortality head not trained),N/A (mortality head not trained),0.678 +/- 0.030,0.413 +/- 0.033
+No_DBN_No_MultiTask,0,0,1,1,5,0.736 (0.554-0.892),0.453 (0.231-0.762),0.249 (0.214-0.289),N/A (mortality head not trained),N/A (mortality head not trained),N/A (mortality head not trained),0.725 +/- 0.046,0.445 +/- 0.044
+No_Static,1,1,0,1,5,0.736 (0.539-0.890),0.479 (0.243-0.797),0.270 (0.242-0.300),0.476 (0.275-0.654),0.063 (0.033-0.181),0.120 (0.100-0.153),0.697 +/- 0.030,0.463 +/- 0.058
+No_Gate,1,1,1,0,5,0.685 (0.508-0.849),0.361 (0.197-0.651),0.263 (0.235-0.293),0.573 (0.317-0.783),0.078 (0.036-0.243),0.132 (0.113-0.159),0.616 +/- 0.144,0.373 +/- 0.085

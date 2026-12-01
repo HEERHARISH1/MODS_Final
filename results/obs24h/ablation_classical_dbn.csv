@@ -1,0 +1,5 @@
+Learner,Task,Metric,with_DBN,without_DBN,Delta,CI95,p_bootstrap
+XGBoost,MODS,AUROC,0.7527,0.7704,-0.0177,-0.071 to +0.034,0.462
+XGBoost,MODS,AUPRC,0.6107,0.6198,-0.0091,-0.077 to +0.057,0.766
+Logistic_Regression,MODS,AUROC,0.6085,0.6068,0.0017,-0.000 to +0.007,0.461
+Logistic_Regression,MODS,AUPRC,0.4172,0.4164,0.0008,-0.000 to +0.003,0.48

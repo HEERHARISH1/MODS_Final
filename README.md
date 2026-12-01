@@ -12,8 +12,8 @@ Official code repository for the research paper:
 
 ## 📌 Overview
 
-Multiple organ dysfunction syndrome (MODS) is a major cause of adverse outcomes in critically injured trauma patients. This repository predicts MODS (ICU days 2–7) from the first 48 hours of ICU data, with 28-day mortality as an auxiliary task. The framework combines:
-1. **Linear-Gaussian Dynamic Bayesian Network (LG-DBN):** models transitions between 4-hour slices for 20 physiological variables; its predictions and residuals form an additional input stream.
+Multiple organ dysfunction syndrome (MODS) is a major cause of adverse outcomes in critically injured trauma patients. This repository predicts MODS on ICU days 2–7 using only data from the first 24 hours of the ICU stay (no overlap between predictor and outcome windows), with 28-day mortality as an auxiliary task. MODS is defined as ≥2 concurrent organ failures on the same ICU day; patients with MODS on day 1 are excluded. A 0–48 h → days 3–7 sensitivity analysis is also provided. The framework combines:
+1. **Linear-Gaussian Dynamic Bayesian Network (LG-DBN):** models transitions between 4-hour slices for 20 physiological variables; a mutual-information gate keeps the most informative variables (K = 2 in the primary analysis: diastolic BP and GCS total), whose predictions, residuals and uncertainty form an additional input stream.
 2. **Dual-stream Transformer with gated fusion:** separate Transformer encoders for the raw time series and the DBN features, an MLP for static features, and a learned sigmoid gate (2 Transformer layers, dropout 0.20, weight decay 3×10⁻⁴, early-stopping patience 35).
 3. **Multi-task focal loss:** a MODS head and an auxiliary mortality head trained with focal loss (γ = 2, α = 0.75); five-seed ensemble.
 
@@ -21,22 +21,26 @@ Multiple organ dysfunction syndrome (MODS) is a major cause of adverse outcomes 
 
 ## 📊 Key Results
 
-Held-out test set (n = 92; 16 MODS events, 6 deaths) from MIMIC-IV v2.2, using a three-way split by de-identified admission year (train 430 / early-stopping validation 92 / test 92). Values are point estimates with 95% bootstrap confidence intervals (1,000 resamples). Mortality results are based on 6 events and are exploratory.
+Leakage-free primary analysis: predictors from 0–24 h, MODS on ICU days 2–7. Held-out test set (n = 92; 27 MODS events, 6 deaths) from MIMIC-IV v2.2, using a three-way split by de-identified admission year (train 430 / early-stopping validation 92 / test 92). Values are point estimates with 95% bootstrap confidence intervals (1,000 resamples). Mortality results are based on 6 events and are exploratory.
 
-| Model | MODS AUROC | MODS AUPRC | MODS Brier | Mort-28d AUROC | Mort-28d AUPRC | Mort-28d Brier |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Hybrid DBN-Transformer (ours, 5 seeds)** | **0.854** (0.754–0.936) | **0.588** (0.384–0.807) | **0.129** | **0.750** (0.522–0.904) | **0.156** (0.054–0.411) | **0.085** |
-| Hybrid (single seed) | 0.845 (0.760–0.923) | 0.482 (0.312–0.734) | 0.138 | 0.417 (0.183–0.652) | 0.064 (0.026–0.155) | 0.119 |
-| XGBoost | 0.894 (0.814–0.959) | 0.669 (0.459–0.870) | 0.101 | 0.758 (0.543–0.915) | 0.174 (0.057–0.450) | 0.062 |
-| Logistic Regression | 0.789 (0.685–0.892) | 0.511 (0.299–0.756) | 0.178 | 0.657 (0.417–0.866) | 0.126 (0.040–0.335) | 0.094 |
-| Standalone DBN residual score | 0.801 | 0.428 | 0.138 | — | — | — |
-| ISS proxy | 0.485 (0.342–0.634) | 0.272 (0.114–0.451) | — | 0.386 (0.236–0.559) | 0.059 (0.022–0.117) | — |
-| SOFA-24h* | 0.500 (0.500–0.500) | 0.174 (0.098–0.250) | — | 0.500 (0.500–0.500) | 0.065 (0.022–0.120) | — |
-| No skill (prevalence) | 0.500 | 0.174 | 0.144 | 0.500 | 0.065 | 0.061 |
+| Model | MODS AUROC | MODS AUPRC | Mort-28d AUROC | Mort-28d AUPRC |
+| :--- | :---: | :---: | :---: | :---: |
+| **Hybrid DBN-Transformer (ours, 5 seeds)** | **0.766** (0.648–0.880) | **0.643** (0.450–0.810) | 0.686 (0.502–0.841) | 0.117 (0.048–0.278) |
+| Hybrid (single seed) | 0.755 (0.641–0.869) | 0.606 (0.415–0.777) | 0.694 (0.502–0.858) | 0.119 (0.046–0.298) |
+| XGBoost | 0.753 (0.629–0.861) | 0.611 (0.435–0.779) | 0.653 (0.418–0.870) | 0.133 (0.041–0.374) |
+| Logistic Regression | 0.609 (0.481–0.740) | 0.417 (0.283–0.616) | 0.583 (0.292–0.854) | 0.105 (0.037–0.275) |
+| ISS proxy | 0.544 (0.426–0.668) | 0.369 (0.241–0.513) | 0.386 (0.236–0.559) | 0.059 (0.022–0.117) |
+| SOFA-24h* | 0.500 | 0.293 | 0.500 | 0.065 |
+| No skill (prevalence) | 0.500 | 0.293 | 0.500 | 0.065 |
 
-\*Near-constant in this cohort; reported for completeness only.
+\*Organ-failure count, constant in this test set; not a valid SOFA baseline (see [RESULTS.md](RESULTS.md), §6).
 
-XGBoost achieved higher point estimates than the hybrid model, with overlapping confidence intervals. See the paper for calibration, decision-curve and ablation results.
+- **Hybrid vs XGBoost (paired bootstrap, same patients):** Δ MODS AUROC +0.014 (−0.040 to +0.070), p = 0.63. The two models are statistically indistinguishable.
+- **Corrected ablation (same 5 seeds for every variant, paired Δ):** DBN features Δ AUROC −0.028 (p = 0.051); multi-task learning Δ 0.000 (p = 1.00); feature gate Δ −0.019 (p = 0.18). No component improves MODS discrimination significantly.
+- **Calibration:** the hybrid's Brier score (0.256) is worse than the no-skill reference (0.207); recalibration is needed before clinical-utility claims.
+- **Sensitivity analysis (0–48 h → days 3–7, n = 282):** hybrid MODS AUROC 0.733 (0.554–0.892); conclusions unchanged.
+
+Full results, ablation tables, the before/after comparison with the earlier (leaky) design, and limitations are in **[RESULTS.md](RESULTS.md)**. Aggregate summary files are in [`results/`](results/) and the figures are in [`figures/`](figures/).
 
 ---
 
@@ -61,12 +65,15 @@ In strict adherence to the **PhysioNet Credentialed Health Data Use Agreement (D
 ├── models/
 │   ├── __init__.py
 │   └── pipeline.py             # Complete Hybrid DBN-Transformer implementation
-├── figures/                    # Generated when the pipeline runs (written to outputs/pipeline/)
-├── results/                    # Benchmark metrics
-│   └── results.csv             # Evaluation performance summary (Table I)
+├── figures/                    # ROC / PR / calibration / DCA figures (primary analysis)
+├── results/                    # Aggregate metrics only (no patient-level data)
+│   ├── results.csv             # Table I, primary analysis (0–24 h)
+│   ├── obs24h/                 # Primary: results, ablation, paired tests, cohort summary
+│   └── obs48h/                 # Sensitivity: 0–48 h → days 3–7
 ├── utils/
 │   ├── __init__.py
 │   └── logging_utils.py        # Logging configuration
+├── RESULTS.md                  # Full revised results and ablation
 ├── run_pipeline.py             # Top-level execution entrypoint
 ├── requirements.txt            # Python dependencies
 ├── LICENSE                     # MIT License
@@ -105,22 +112,29 @@ export GCP_PROJECT="your-google-cloud-project-id"
 $env:GCP_PROJECT="your-google-cloud-project-id"
 ```
 
-Download and cache the required tables:
+Optionally keep the MIMIC-IV cache outside synced folders (OneDrive, Dropbox) and git:
 
 ```bash
-python data/loader.py
+export MIMIC_CACHE_DIR="/path/outside/repo/mimic-cache"     # Windows: $env:MIMIC_CACHE_DIR="C:\mimic-cache"
 ```
-*This queries MIMIC-IV tables from BigQuery and saves local Parquet caches under `data/cache/`.*
+
+Tables are downloaded from BigQuery on the first run with `--download` and cached as Parquet. Projects without billing (BigQuery sandbox) are supported.
 
 ### 3. Training & Evaluation
 
-To run the complete pipeline (data preprocessing, DBN structure learning, Transformer ensemble training, validation, ablation study, and figure generation):
+Primary analysis (0–24 h predictors → MODS on ICU days 2–7), including the ablation study:
 
 ```bash
-python run_pipeline.py
+python run_pipeline.py --download --obs-hours 24 --skip-interpretability --output-dir outputs/obs24h
 ```
 
-Outputs including calibration curves, ROC/PR curves, and evaluation tables will be generated in `outputs/pipeline/`.
+Sensitivity analysis (0–48 h predictors → MODS on ICU days 3–7):
+
+```bash
+python run_pipeline.py --obs-hours 48 --skip-interpretability --output-dir outputs/obs48h
+```
+
+Remove `--skip-interpretability` to also compute SHAP, integrated gradients and attention maps (slow on CPU); add `--skip-ablation` to train only the main models. Each run writes `final_results.csv`, `ablation_summary.csv`, `ablation_paired_deltas.csv`, `ablation_classical_dbn.csv`, `paired_hybrid_vs_xgboost.csv`, `cohort_summary.json` and figures to the output directory. Run `python run_pipeline.py --help` for all options.
 
 ---
 

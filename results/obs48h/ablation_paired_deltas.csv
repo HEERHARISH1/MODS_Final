@@ -1,0 +1,21 @@
+Component,Task,Metric,Reference,Without,Delta,CI95,p_bootstrap,per_seed_delta_mean_sd,seeds_reference_better
+DBN (with multi-task),MODS,AUROC,Full_Model,No_DBN,0.0142,-0.047 to +0.077,0.625,+0.039 +/- 0.070,3/5
+DBN (with multi-task),MODS,AUPRC,Full_Model,No_DBN,0.0274,-0.062 to +0.161,0.472,-0.023 +/- 0.054,2/5
+DBN (with multi-task),Mort28d,AUROC,Full_Model,No_DBN,-0.0854,-0.220 to +0.024,0.2009,,
+DBN (with multi-task),Mort28d,AUPRC,Full_Model,No_DBN,-0.0098,-0.038 to +0.005,0.2114,,
+DBN (single-task),MODS,AUROC,No_MultiTask,No_DBN_No_MultiTask,-0.0398,-0.133 to +0.062,0.393,-0.047 +/- 0.063,0/5
+DBN (single-task),MODS,AUPRC,No_MultiTask,No_DBN_No_MultiTask,-0.0323,-0.192 to +0.133,0.651,-0.031 +/- 0.037,1/5
+Multi-task (with DBN),MODS,AUROC,Full_Model,No_MultiTask,0.0369,-0.078 to +0.138,0.464,+0.020 +/- 0.065,3/5
+Multi-task (with DBN),MODS,AUPRC,Full_Model,No_MultiTask,0.0028,-0.188 to +0.193,0.929,+0.002 +/- 0.066,2/5
+Multi-task (without DBN),MODS,AUROC,No_DBN,No_DBN_No_MultiTask,-0.017,-0.087 to +0.052,0.62,-0.065 +/- 0.088,1/5
+Multi-task (without DBN),MODS,AUPRC,No_DBN,No_DBN_No_MultiTask,-0.0569,-0.238 to +0.053,0.33,-0.006 +/- 0.040,3/5
+DBN + multi-task jointly,MODS,AUROC,Full_Model,No_DBN_No_MultiTask,-0.0028,-0.069 to +0.054,1.0,-0.026 +/- 0.044,1/5
+DBN + multi-task jointly,MODS,AUPRC,Full_Model,No_DBN_No_MultiTask,-0.0295,-0.183 to +0.109,0.709,-0.029 +/- 0.064,1/5
+Static features,MODS,AUROC,Full_Model,No_Static,-0.0028,-0.075 to +0.064,0.995,+0.002 +/- 0.034,3/5
+Static features,MODS,AUPRC,Full_Model,No_Static,-0.0555,-0.229 to +0.118,0.558,-0.048 +/- 0.079,2/5
+Static features,Mort28d,AUROC,Full_Model,No_Static,-0.0366,-0.135 to +0.000,0.5691,,
+Static features,Mort28d,AUPRC,Full_Model,No_Static,-0.0037,-0.017 to +0.000,0.5889,,
+Feature gate,MODS,AUROC,Full_Model,No_Gate,0.0483,-0.016 to +0.124,0.175,+0.083 +/- 0.118,4/5
+Feature gate,MODS,AUPRC,Full_Model,No_Gate,0.0624,-0.020 to +0.226,0.15,+0.043 +/- 0.080,4/5
+Feature gate,Mort28d,AUROC,Full_Model,No_Gate,-0.1341,-0.238 to -0.048,0.0046,,
+Feature gate,Mort28d,AUPRC,Full_Model,No_Gate,-0.0188,-0.087 to -0.003,0.0046,,

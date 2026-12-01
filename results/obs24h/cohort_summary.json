@@ -1,0 +1,27 @@
+{
+  "predictor_window_hours": [
+    0,
+    24
+  ],
+  "outcome_icu_days": [
+    2,
+    7
+  ],
+  "outcome_window_hours": [
+    24,
+    168
+  ],
+  "min_icu_los_hours": 24,
+  "mods_definition": ">=2 organ failures on the same ICU day (24-h block)",
+  "n_seeds_main_and_ablation": 5,
+  "n_total_after_all_filters": 614,
+  "n_mods_test": 27,
+  "n_deaths_test": 6,
+  "n_train": 430,
+  "n_stopval": 92,
+  "n_test": 92,
+  "mods_prevalence_train": 0.2372093023255814,
+  "mods_prevalence_test": 0.29347826086956524,
+  "mortality_prevalence_train": 0.06046511627906977,
+  "mortality_prevalence_test": 0.06521739130434782
+}

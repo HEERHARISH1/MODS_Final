@@ -39,8 +39,13 @@ LABEVENTS_ITEMIDS = {
     "wbc": 51301, "hemoglobin": 51222, "urine_out": 51108,
 }
 
-# Persistent cache directory — survives --fresh runs
-_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
+# Persistent cache directory — survives --fresh runs.
+# Set MIMIC_CACHE_DIR (or pass --cache-dir to the pipeline) to keep the data
+# outside synced folders such as OneDrive.
+_CACHE_DIR = os.getenv(
+    "MIMIC_CACHE_DIR",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache"),
+)
 
 
 def _cache_path(name: str) -> str:
@@ -67,7 +72,14 @@ def _query(client, name: str, sql: str) -> pd.DataFrame:
     if cached is not None:
         return cached
     logger.info(f"Downloading {name} from BigQuery …")
-    df = client.query(sql).to_dataframe(create_bqstorage_client=True)
+    job = client.query(sql)
+    try:
+        # Fast path (Storage Read API); may require billing to be enabled.
+        df = job.to_dataframe(create_bqstorage_client=True)
+    except Exception as exc:
+        # BigQuery sandbox / no billing: fall back to the free REST download.
+        logger.info(f"  Storage API unavailable ({type(exc).__name__}); using standard download.")
+        df = job.to_dataframe(create_bqstorage_client=False)
     _save_cache(name, df)
     return df
 

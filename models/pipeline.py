@@ -206,18 +206,9 @@ class PipelineConfig:
     """Central configuration container for the hybrid prediction pipeline."""
 
     # ---- Paths ----
-    cache_dir: str = field(
-        default_factory=lambda: os.getenv(
-            "CACHE_DIR",
-            str(Path(__file__).resolve().parent.parent / "data" / "cache"),
-        )
-    )
-    output_dir: str = field(
-        default_factory=lambda: os.getenv(
-            "OUTPUT_DIR",
-            str(Path(__file__).resolve().parent.parent / "outputs" / "pipeline"),
-        )
-    )
+    # Resolved relative to the repository root (same place data/loader.py writes).
+    cache_dir: str = str(Path(__file__).resolve().parent.parent / "data" / "cache")
+    output_dir: str = "outputs/pipeline"
 
     # ---- Three-way split by de-identified admission year fractions ----
     train_frac: float = 0.70
@@ -227,10 +218,19 @@ class PipelineConfig:
     # ---- Cohort selection criteria ----
     min_age: int = 18
     min_iss: int = 9
-    min_icu_hours: int = 24
-    obs_hours: int = 48
+    # ---- Prediction design (non-overlapping windows) ----
+    # Predictors use ONLY [0, obs_hours). The outcome is assessed ONLY on ICU
+    # days that start at or after obs_hours, up to outcome_end_hours (day 7).
+    # Patients with MODS on any day inside the observation window are excluded
+    # (prevalent, not incident, MODS). Patients must still be in the ICU at the
+    # prediction time, so min_icu_hours is forced to equal obs_hours.
+    #   obs_hours=24 -> predictors 0-24h, outcome ICU days 2-7 (24-168h)
+    #   obs_hours=48 -> predictors 0-48h, outcome ICU days 3-7 (48-168h)
+    obs_hours: int = 24
+    outcome_end_hours: int = 168
     slice_hours: int = 4
-    n_slices: int = 12  # obs_hours / slice_hours
+    min_icu_hours: int = 24   # overwritten in __post_init__ (= obs_hours)
+    n_slices: int = 6         # overwritten in __post_init__ (= obs_hours / slice_hours)
 
     # ---- Physiological variable names (20 total) ----
     vital_names: List[str] = field(default_factory=lambda: [
@@ -245,9 +245,12 @@ class PipelineConfig:
         "mechanical_ventilation", "vasopressor", "renal_replacement",
     ])
 
-    # ---- Static feature names (11 total) ----
+    # ---- Static feature names (10 total) ----
+    # icu_los_h was removed: min(LOS, obs_hours) encodes whether the patient
+    # left the ICU before the window closed, which is not known at prediction
+    # time. With the landmark design (LOS >= obs_hours) it would also be constant.
     static_base: List[str] = field(default_factory=lambda: [
-        "age", "icu_los_h", "iss_proxy", "sex", "chest_ais_max",
+        "age", "iss_proxy", "sex", "chest_ais_max",
     ])
     static_ext: List[str] = field(default_factory=lambda: [
         "weight_median", "saps2_proxy", "vasopressor_first24h",
@@ -294,11 +297,31 @@ class PipelineConfig:
     integrated_grad_steps: int = 50
 
     # ---- Ensemble configuration ----
+    # Ablations use the SAME number of seeds and the SAME seed values as the
+    # main ensemble, so the ablation "Full_Model" row is the main model itself.
     n_ensemble_main: int = 5
-    n_ensemble_ablation: int = 3
+    ensemble_base_seed: int = 100
 
     # ---- Device ----
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
+
+    def __post_init__(self) -> None:
+        if self.obs_hours % 24 != 0 or self.obs_hours % self.slice_hours != 0:
+            raise ValueError("obs_hours must be a multiple of 24 and of slice_hours")
+        if self.outcome_end_hours <= self.obs_hours:
+            raise ValueError("outcome_end_hours must exceed obs_hours")
+        self.n_slices = self.obs_hours // self.slice_hours
+        self.min_icu_hours = self.obs_hours
+
+    @property
+    def obs_days(self) -> int:
+        """Number of ICU days covered by the observation window."""
+        return self.obs_hours // 24
+
+    @property
+    def outcome_days(self) -> Tuple[int, int]:
+        """First and last ICU day (1-indexed) on which MODS is assessed."""
+        return self.obs_days + 1, self.outcome_end_hours // 24
 
     @property
     def test_frac(self) -> float:
@@ -601,15 +624,27 @@ class FeatureEngineer:
     # 4.1  Time-sliced event extraction
     # -------------------------------------------------------------------------
     def build_events(
-        self, tables: Dict[str, pd.DataFrame], cohort: pd.DataFrame
+        self,
+        tables: Dict[str, pd.DataFrame],
+        cohort: pd.DataFrame,
+        max_hours: Optional[float] = None,
     ) -> pd.DataFrame:
         """
         Extract physiological measurements and bin them into 4-hour slices.
 
+        max_hours=None  -> predictor events, [0, obs_hours) only.
+        max_hours=H     -> label events, [0, H); used ONLY to compute the
+                           outcome, never as model input.
+
         Returns a DataFrame with columns:
             stay_id, charttime, intime, hours_in, slice_idx, variable, valuenum
         """
-        self.log.info("Building sliced event tensor...")
+        is_predictor = max_hours is None
+        horizon = float(self.cfg.obs_hours if is_predictor else max_hours)
+        self.log.info(
+            f"Building {'predictor' if is_predictor else 'outcome-label'} "
+            f"events, window [0, {horizon:.0f}h)..."
+        )
         ce = tables["chartevents"]
         le = tables["labevents"]
         icu = tables["icustays"]
@@ -633,8 +668,10 @@ class FeatureEngineer:
             sub["hours_in"] = (
                 (sub["charttime"] - sub["intime"]).dt.total_seconds() / 3600.0
             )
+            # Half-open window: an event at exactly obs_hours belongs to the
+            # outcome period, not to the predictors.
             sub = sub[
-                sub["hours_in"].between(0, self.cfg.obs_hours)
+                (sub["hours_in"] >= 0) & (sub["hours_in"] < horizon)
             ].copy()
             sub["slice_idx"] = (
                 (sub["hours_in"] // self.cfg.slice_hours)
@@ -663,17 +700,34 @@ class FeatureEngineer:
     # 4.2  MODS label computation
     # -------------------------------------------------------------------------
     def compute_mods(
-        self, events: pd.DataFrame, cohort: pd.DataFrame
+        self, label_events: pd.DataFrame, cohort: pd.DataFrame
     ) -> pd.DataFrame:
         """
-        Define MODS as >= 2 organ failures on any ICU day 2-7.
+        Define MODS as >= 2 organ failures on the SAME ICU day (24-h block
+        from ICU admission), on any day in the outcome window.
 
-        Patients with MODS on ICU day 1 (pre-existing organ failure) are
-        excluded from the cohort, as the prediction task is to identify
-        *developing* MODS rather than *prevalent* MODS.
+        label_events must cover [0, outcome_end_hours). Passing the
+        predictor events (truncated at obs_hours) would silently compute the
+        label from the predictor window only; this is checked below.
+
+        Outcome window : ICU days obs_days+1 .. 7 (no overlap with predictors).
+        Exclusion      : MODS on any ICU day 1 .. obs_days (already present at
+                         prediction time, so not an incident outcome).
         """
-        self.log.info("Computing MODS labels (ICU days 2-7)...")
-        ev = events.copy()
+        first_day, last_day = self.cfg.outcome_days
+        self.log.info(
+            f"Computing MODS labels: predictors [0, {self.cfg.obs_hours}h), "
+            f"outcome ICU days {first_day}-{last_day} "
+            f"[{self.cfg.obs_hours}h, {self.cfg.outcome_end_hours}h)..."
+        )
+        max_h = float(label_events["hours_in"].max()) if len(label_events) else 0.0
+        if max_h < self.cfg.obs_hours:
+            raise ValueError(
+                f"label_events end at {max_h:.1f}h, inside the observation "
+                f"window; the outcome would be computed from predictor data. "
+                f"Build them with build_events(..., max_hours=outcome_end_hours)."
+            )
+        ev = label_events.copy()
         ev["icu_day"] = (
             ((ev["charttime"] - ev["intime"]).dt.total_seconds() / 86400.0)
             .clip(lower=0)
@@ -721,17 +775,19 @@ class FeatureEngineer:
 
             return int(failures >= 2)
 
-        # Identify patients with MODS on days 2-7
-        d2_to_d7 = ev[ev["icu_day"].between(2, 7)]
+        ev = ev[ev["stay_id"].isin(set(cohort["stay_id"].astype(int)))]
+
+        # Incident MODS: outcome days only (strictly after the predictor window)
+        outcome_ev = ev[ev["icu_day"].between(first_day, last_day)]
         mods_map: Dict[int, int] = {}
-        for (sid, _), grp in d2_to_d7.groupby(["stay_id", "icu_day"]):
+        for (sid, _), grp in outcome_ev.groupby(["stay_id", "icu_day"]):
             if _sofa_organ_failures(grp):
                 mods_map[int(sid)] = 1
 
-        # Identify patients with pre-existing MODS on day 1 (exclude them)
-        day1 = ev[ev["icu_day"] == 1]
+        # Prevalent MODS: any day inside the predictor window (exclude them)
+        obs_ev = ev[ev["icu_day"].between(1, self.cfg.obs_days)]
         pre_existing: Dict[int, bool] = {}
-        for (sid, _), grp in day1.groupby(["stay_id", "icu_day"]):
+        for (sid, _), grp in obs_ev.groupby(["stay_id", "icu_day"]):
             if _sofa_organ_failures(grp):
                 pre_existing[int(sid)] = True
 
@@ -743,7 +799,10 @@ class FeatureEngineer:
         n_excluded = int(pre_mask.sum())
         cohort = cohort[~pre_mask].reset_index(drop=True)
 
-        self.log.info(f"  Excluded {n_excluded:,} patients with day-1 MODS")
+        self.log.info(
+            f"  Excluded {n_excluded:,} patients with MODS on ICU day(s) "
+            f"1-{self.cfg.obs_days} (prevalent at prediction time)"
+        )
         self.log.info(
             f"  Final cohort: {len(cohort):,} patients | "
             f"MODS+ = {cohort['mods_label'].sum():,} "
@@ -2009,7 +2068,11 @@ class HybridModel(nn.Module):
         features.append(static_encoded)
 
         fused = torch.cat(features, dim=-1)
-        fused = fused * self.gate(fused)
+        # Sigmoid gate only when enabled. (Previously the No_Gate variant used
+        # nn.Identity() here, which turned this line into fused * fused, i.e.
+        # it squared the fused features instead of removing the gate.)
+        if self.use_gate:
+            fused = fused * self.gate(fused)
 
         mods_logit = self.head_mods(fused).squeeze(-1)
         mort_logit = self.head_mort(fused).squeeze(-1)
@@ -2547,7 +2610,7 @@ def evaluate_severity_baselines(
             ("MODS", "mods_label"),
             ("Mort28d", "mortality_28d"),
         ]:
-            y_true = merged[y_col].valuese
+            y_true = merged[y_col].values
             for mname, fn in [
                 ("AUROC", roc_auc_score),
                 ("AUPRC", average_precision_score),
@@ -3383,178 +3446,327 @@ def run_integrated_gradients(
 # =============================================================================
 # 11. ABLATION STUDIES
 # =============================================================================
+# Methodology (corrected):
+#   * Every variant is trained with the SAME seeds (cfg.ensemble_base_seed ..
+#     + n_ensemble_main - 1) and the SAME number of members as the headline
+#     model. "Full_Model" is not retrained: it IS the headline ensemble, so the
+#     ablation reference and the main results table can no longer disagree.
+#   * DBN x multi-task is run as a 2x2 factorial, so each component's effect
+#     is measured with and without the other (interaction is visible).
+#   * Contributions are paired: Delta = metric(reference) - metric(variant),
+#     computed on the SAME bootstrap resamples of the SAME test patients, with
+#     a 95% percentile CI and a two-sided bootstrap p-value. Separate,
+#     overlapping marginal CIs are not used as evidence of (no) difference.
+#   * Seed-level spread is reported (per-seed mean +/- SD and the number of
+#     seeds on which the reference beats the variant), so an ensemble-level
+#     difference that is within seed noise is visible as such.
+#   * Variants trained without the mortality loss have an untrained mortality
+#     head; their mortality metrics are reported as N/A instead of numbers.
+#   * The DBN contribution is also checked model-agnostically: XGBoost and LR
+#     with vs without the DBN feature block, same paired bootstrap.
+# -----------------------------------------------------------------------------
+ABLATION_VARIANTS: Dict[str, Dict[str, bool]] = {
+    "Full_Model":          dict(use_dbn=True,  use_multi_task=True,  use_static=True,  use_gate=True),
+    "No_DBN":              dict(use_dbn=False, use_multi_task=True,  use_static=True,  use_gate=True),
+    "No_MultiTask":        dict(use_dbn=True,  use_multi_task=False, use_static=True,  use_gate=True),
+    "No_DBN_No_MultiTask": dict(use_dbn=False, use_multi_task=False, use_static=True,  use_gate=True),
+    "No_Static":           dict(use_dbn=True,  use_multi_task=True,  use_static=False, use_gate=True),
+    "No_Gate":             dict(use_dbn=True,  use_multi_task=True,  use_static=True,  use_gate=False),
+}
+
+# (component, reference variant, variant without the component)
+ABLATION_CONTRASTS: List[Tuple[str, str, str]] = [
+    ("DBN (with multi-task)",        "Full_Model",   "No_DBN"),
+    ("DBN (single-task)",            "No_MultiTask", "No_DBN_No_MultiTask"),
+    ("Multi-task (with DBN)",        "Full_Model",   "No_MultiTask"),
+    ("Multi-task (without DBN)",     "No_DBN",       "No_DBN_No_MultiTask"),
+    ("DBN + multi-task jointly",     "Full_Model",   "No_DBN_No_MultiTask"),
+    ("Static features",              "Full_Model",   "No_Static"),
+    ("Feature gate",                 "Full_Model",   "No_Gate"),
+]
+
+
+def make_weighted_train_loader(ds: Dataset, y_mods: np.ndarray, cfg: PipelineConfig) -> DataLoader:
+    """Class-balanced training loader (identical for every model/variant)."""
+    n_pos = y_mods.sum()
+    n_neg = len(y_mods) - n_pos
+    w = np.where(y_mods == 1, 1.0 / (n_pos + 1e-6), 1.0 / (n_neg + 1e-6))
+    sampler = WeightedRandomSampler(
+        torch.from_numpy(w).float(), len(w), replacement=True
+    )
+    return DataLoader(ds, batch_size=cfg.batch_size, sampler=sampler, num_workers=0)
+
+
+def paired_bootstrap_delta(
+    y_true: np.ndarray,
+    p_ref: np.ndarray,
+    p_alt: np.ndarray,
+    metric_fn: callable,
+    n_bootstrap: int = 2000,
+    seed: int = 42,
+) -> Tuple[float, float, float, float]:
+    """
+    Paired bootstrap for metric(ref) - metric(alt) on the same patients.
+
+    Returns (delta, ci_low, ci_high, two_sided_p). p is the bootstrap
+    proportion of resamples on the other side of zero, doubled.
+    """
+    y_true = np.asarray(y_true)
+    if len(np.unique(y_true)) < 2:
+        return (float("nan"),) * 4
+    rng = np.random.RandomState(seed)
+    n = len(y_true)
+    deltas = []
+    for _ in range(n_bootstrap):
+        idx = rng.choice(n, n, replace=True)
+        if len(np.unique(y_true[idx])) < 2:
+            continue
+        deltas.append(metric_fn(y_true[idx], p_ref[idx]) - metric_fn(y_true[idx], p_alt[idx]))
+    deltas = np.asarray(deltas)
+    point = metric_fn(y_true, p_ref) - metric_fn(y_true, p_alt)
+    p_two = min(1.0, 2.0 * min((deltas <= 0).mean(), (deltas >= 0).mean()))
+    return float(point), float(np.percentile(deltas, 2.5)), float(np.percentile(deltas, 97.5)), float(p_two)
+
+
+def _fmt_delta(d: float, lo: float, hi: float, p: float) -> Dict[str, Any]:
+    return {
+        "Delta": round(d, 4),
+        "CI95": f"{lo:+.3f} to {hi:+.3f}",
+        "p_bootstrap": round(p, 4),
+    }
+
+
 def run_single_ablation(
     ablation_name: str,
-    X_raw_train: np.ndarray,
-    X_dbn_train: np.ndarray,
-    X_static_train: np.ndarray,
-    X_raw_sv: np.ndarray,
-    X_dbn_sv: np.ndarray,
-    X_static_sv: np.ndarray,
-    X_raw_test: np.ndarray,
-    X_dbn_test: np.ndarray,
-    X_static_test: np.ndarray,
-    y_mods_train: np.ndarray,
-    y_mort_train: np.ndarray,
-    y_mods_sv: np.ndarray,
-    y_mort_sv: np.ndarray,
-    y_mods_test: np.ndarray,
-    y_mort_test: np.ndarray,
+    data: Dict[str, np.ndarray],
     cfg: PipelineConfig,
     logger: logging.Logger,
     output_dir: Path,
+    precomputed_models: Optional[List[HybridModel]] = None,
 ) -> Dict[str, Any]:
     """
-    Run a single ablation experiment with the standard train/stopval/test protocol.
-
-    All variants are scored on the same held-out test set with matching
-    bootstrap CIs, ensuring direct comparability.
+    Train (or reuse) one ablation variant with the headline seed protocol and
+    return per-seed and ensemble test-set predictions.
     """
-    logger.info(f"\n{'='*50}\nAblation: {ablation_name}\n{'='*50}")
+    flags = ABLATION_VARIANTS[ablation_name]
+    logger.info(f"\n{'='*50}\nAblation: {ablation_name} {flags}\n{'='*50}")
 
-    use_dbn = "No_DBN" not in ablation_name
-    use_gate = "No_Gate" not in ablation_name
-    use_multi_task = "No_MultiTask" not in ablation_name
+    def _static(x: np.ndarray) -> np.ndarray:
+        # Static stream is kept but fed zeros (= training mean after z-scoring),
+        # so network capacity is identical to the full model.
+        return x if flags["use_static"] else np.zeros_like(x)
 
-    d_raw = X_raw_train.shape[-1]
-    d_dbn = X_dbn_train.shape[-1] if use_dbn else 1
-    n_static = X_static_train.shape[-1]
-
-    # For No_Static ablation, zero out static features
-    Xs_tr_use = X_static_train if "No_Static" not in ablation_name else np.zeros_like(X_static_train)
-    Xs_sv_use = X_static_sv if "No_Static" not in ablation_name else np.zeros_like(X_static_sv)
-    Xs_te_use = X_static_test if "No_Static" not in ablation_name else np.zeros_like(X_static_test)
-
-    model_kwargs = dict(
-        d_raw=d_raw, d_dbn=d_dbn, n_static=n_static,
-        cfg=cfg, use_dbn=use_dbn, use_gate=use_gate,
-    )
-
-    # Build data loaders
-    ds_train = MODSDataset(X_raw_train, X_dbn_train, Xs_tr_use, y_mods_train, y_mort_train)
-    ds_sv = MODSDataset(X_raw_sv, X_dbn_sv, Xs_sv_use, y_mods_sv, y_mort_sv)
-    ds_test = MODSDataset(X_raw_test, X_dbn_test, Xs_te_use, y_mods_test, y_mort_test)
-
-    # Weighted sampling for class imbalance
-    n_pos = y_mods_train.sum()
-    n_neg = len(y_mods_train) - n_pos
-    sample_weights = np.where(
-        y_mods_train == 1,
-        1.0 / (n_pos + 1e-6),
-        1.0 / (n_neg + 1e-6),
-    )
-    sampler = WeightedRandomSampler(
-        torch.from_numpy(sample_weights).float(),
-        len(sample_weights),
-        replacement=True,
-    )
-
-    dl_train = DataLoader(ds_train, batch_size=cfg.batch_size, sampler=sampler, num_workers=0)
+    ds_train = MODSDataset(data["Xr_tr"], data["Xd_tr"], _static(data["Xs_tr"]), data["ym_tr"], data["yo_tr"])
+    ds_sv = MODSDataset(data["Xr_sv"], data["Xd_sv"], _static(data["Xs_sv"]), data["ym_sv"], data["yo_sv"])
+    ds_test = MODSDataset(data["Xr_te"], data["Xd_te"], _static(data["Xs_te"]), data["ym_te"], data["yo_te"])
     dl_sv = DataLoader(ds_sv, batch_size=64, shuffle=False, num_workers=0)
     dl_test = DataLoader(ds_test, batch_size=64, shuffle=False, num_workers=0)
 
-    # Train ensemble
-    models, epoch_logs = train_ensemble(
-        model_kwargs, dl_train, dl_sv, cfg, logger,
-        n_members=cfg.n_ensemble_ablation,
-        use_multi_task=use_multi_task,
-        base_seed=2000,
-    )
+    if precomputed_models is not None:
+        logger.info("  Reusing the headline ensemble (same seeds) - not retrained.")
+        models = precomputed_models
+        epoch_log0 = None
+    else:
+        model_kwargs = dict(
+            d_raw=data["Xr_tr"].shape[-1],
+            d_dbn=data["Xd_tr"].shape[-1] if flags["use_dbn"] else 1,
+            n_static=data["Xs_tr"].shape[-1],
+            cfg=cfg, use_dbn=flags["use_dbn"], use_gate=flags["use_gate"],
+        )
+        dl_train = make_weighted_train_loader(ds_train, data["ym_tr"], cfg)
+        models, epoch_logs = train_ensemble(
+            model_kwargs, dl_train, dl_sv, cfg, logger,
+            n_members=cfg.n_ensemble_main,
+            use_multi_task=flags["use_multi_task"],
+            base_seed=cfg.ensemble_base_seed,
+        )
+        epoch_log0 = epoch_logs[0]
+        pd.DataFrame(epoch_log0).to_csv(output_dir / f"{ablation_name}_epoch_log_seed0.csv", index=False)
+        torch.save(models[0].state_dict(), output_dir / f"{ablation_name}_model_seed0.pt")
 
-    # Evaluate on test set
-    results, pred_mods, pred_mort = evaluate_ensemble(
-        models, dl_test, cfg, logger, label=ablation_name
-    )
+    seed_pm, seed_pmo = [], []
+    for m in models:
+        _, _, pm, pmo = _predict_probs(m, dl_test, cfg.device)
+        seed_pm.append(pm)
+        seed_pmo.append(pmo)
+    pm_ens = np.mean(seed_pm, axis=0)
+    pmo_ens = np.mean(seed_pmo, axis=0)
 
-    # Save artefacts
-    torch.save(
-        models[0].state_dict(),
-        output_dir / f"{ablation_name}_model_seed0.pt"
-    )
-    pd.DataFrame(epoch_logs[0]).to_csv(
-        output_dir / f"{ablation_name}_epoch_log_seed0.csv", index=False
-    )
+    metrics, _, _ = _format_metrics(data["ym_te"], data["yo_te"], pm_ens, pmo_ens, cfg, logger, ablation_name)
+    if not flags["use_multi_task"]:
+        for k in list(metrics):
+            if k.startswith("Mort28d_"):
+                metrics[k] = "N/A (mortality head not trained)"
 
     return {
         "name": ablation_name,
-        "metrics": results,
-        "pred_mods": pred_mods,
-        "pred_mort": pred_mort,
-        "epoch_log": epoch_logs[0],
+        "flags": flags,
+        "metrics": metrics,
+        "pred_mods": pm_ens,
+        "pred_mort": pmo_ens if flags["use_multi_task"] else None,
+        "seed_pred_mods": seed_pm,
+        "epoch_log": epoch_log0,
     }
 
 
 def run_ablation_study(
-    X_raw_train: np.ndarray,
-    X_dbn_train: np.ndarray,
-    X_static_train: np.ndarray,
-    X_raw_sv: np.ndarray,
-    X_dbn_sv: np.ndarray,
-    X_static_sv: np.ndarray,
-    X_raw_test: np.ndarray,
-    X_dbn_test: np.ndarray,
-    X_static_test: np.ndarray,
-    y_mods_train: np.ndarray,
-    y_mort_train: np.ndarray,
-    y_mods_sv: np.ndarray,
-    y_mort_sv: np.ndarray,
-    y_mods_test: np.ndarray,
-    y_mort_test: np.ndarray,
+    data: Dict[str, np.ndarray],
     cfg: PipelineConfig,
     logger: logging.Logger,
     output_dir: Path,
-) -> pd.DataFrame:
+    main_models: List[HybridModel],
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Run all ablation experiments and compile results.
-
-    Each ablation variant uses the same train/stopval/test splits and is
-    scored with identical bootstrap CIs, making results directly comparable
-    to the main model metrics.
+    Run all variants and the paired contrasts. Writes:
+        ablation_summary.csv         per-variant test metrics (+ seed spread)
+        ablation_paired_deltas.csv   paired-bootstrap component contributions
     """
-    ablation_names = [
-        "Full_Model", "No_DBN", "No_Static", "No_MultiTask", "No_Gate"
-    ]
     ablation_dir = output_dir / "ablations"
     ablation_dir.mkdir(parents=True, exist_ok=True)
+    y = data["ym_te"]
 
-    all_results = []
-    for name in ablation_names:
-        result = run_single_ablation(
-            name,
-            X_raw_train, X_dbn_train, X_static_train,
-            X_raw_sv, X_dbn_sv, X_static_sv,
-            X_raw_test, X_dbn_test, X_static_test,
-            y_mods_train, y_mort_train,
-            y_mods_sv, y_mort_sv,
-            y_mods_test, y_mort_test,
-            cfg, logger, ablation_dir,
+    results: Dict[str, Dict[str, Any]] = {}
+    for name in ABLATION_VARIANTS:
+        results[name] = run_single_ablation(
+            name, data, cfg, logger, ablation_dir,
+            precomputed_models=main_models if name == "Full_Model" else None,
         )
-        all_results.append(result)
 
-    # Build summary table
-    summary_rows = []
-    for r in all_results:
-        row = {"Model": r["name"]}
+    # ---- Per-variant summary ----
+    rows = []
+    for name, r in results.items():
+        seed_auroc = [roc_auc_score(y, p) for p in r["seed_pred_mods"]]
+        seed_auprc = [average_precision_score(y, p) for p in r["seed_pred_mods"]]
+        row = {"Variant": name, **{k: int(v) for k, v in r["flags"].items()},
+               "n_seeds": len(r["seed_pred_mods"])}
         for task in ["MODS", "Mort28d"]:
             for metric in ["AUROC", "AUPRC", "Brier"]:
-                key = f"{task}_{metric}"
-                row[f"{task}_{metric}"] = r["metrics"].get(key, "N/A")
-        summary_rows.append(row)
-
-    df_summary = pd.DataFrame(summary_rows)
+                row[f"{task}_{metric}_ensemble"] = r["metrics"].get(f"{task}_{metric}", "N/A")
+        row["MODS_AUROC_per_seed_mean_sd"] = f"{np.mean(seed_auroc):.3f} +/- {np.std(seed_auroc, ddof=1):.3f}"
+        row["MODS_AUPRC_per_seed_mean_sd"] = f"{np.mean(seed_auprc):.3f} +/- {np.std(seed_auprc, ddof=1):.3f}"
+        rows.append(row)
+    df_summary = pd.DataFrame(rows)
     df_summary.to_csv(output_dir / "ablation_summary.csv", index=False)
-    logger.info(f"\nAblation Summary (held-out test set):\n{df_summary.to_string()}")
 
-    return df_summary
+    # ---- Paired contrasts ----
+    delta_rows = []
+    for component, ref, alt in ABLATION_CONTRASTS:
+        r_ref, r_alt = results[ref], results[alt]
+        for metric_name, fn in [("AUROC", roc_auc_score), ("AUPRC", average_precision_score)]:
+            d, lo, hi, p = paired_bootstrap_delta(
+                y, r_ref["pred_mods"], r_alt["pred_mods"], fn, 2000, cfg.seed
+            )
+            seed_d = [fn(y, a) - fn(y, b) for a, b in zip(r_ref["seed_pred_mods"], r_alt["seed_pred_mods"])]
+            delta_rows.append({
+                "Component": component, "Task": "MODS", "Metric": metric_name,
+                "Reference": ref, "Without": alt,
+                **_fmt_delta(d, lo, hi, p),
+                "per_seed_delta_mean_sd": f"{np.mean(seed_d):+.3f} +/- {np.std(seed_d, ddof=1):.3f}",
+                "seeds_reference_better": f"{int(np.sum(np.array(seed_d) > 0))}/{len(seed_d)}",
+            })
+        # Mortality contrasts only where both variants trained the mortality head
+        if r_ref["pred_mort"] is not None and r_alt["pred_mort"] is not None:
+            for metric_name, fn in [("AUROC", roc_auc_score), ("AUPRC", average_precision_score)]:
+                d, lo, hi, p = paired_bootstrap_delta(
+                    data["yo_te"], r_ref["pred_mort"], r_alt["pred_mort"], fn, 2000, cfg.seed
+                )
+                delta_rows.append({
+                    "Component": component, "Task": "Mort28d", "Metric": metric_name,
+                    "Reference": ref, "Without": alt, **_fmt_delta(d, lo, hi, p),
+                    "per_seed_delta_mean_sd": "", "seeds_reference_better": "",
+                })
+    df_delta = pd.DataFrame(delta_rows)
+    df_delta.to_csv(output_dir / "ablation_paired_deltas.csv", index=False)
+
+    logger.info(f"\nAblation summary (held-out test set):\n{df_summary.to_string()}")
+    logger.info(
+        "\nPaired contributions (Delta = reference - without; >0 means the "
+        f"component helps):\n{df_delta.to_string()}"
+    )
+    return df_summary, df_delta
+
+
+def run_classical_dbn_ablation(
+    flat_train_with: np.ndarray, flat_test_with: np.ndarray,
+    flat_train_without: np.ndarray, flat_test_without: np.ndarray,
+    y_mods_train: np.ndarray, y_mods_test: np.ndarray,
+    cfg: PipelineConfig, logger: logging.Logger,
+) -> pd.DataFrame:
+    """Model-agnostic DBN check: same learner, with vs without DBN features."""
+    rows = []
+
+    def _fit_predict(kind: str, Xtr: np.ndarray, Xte: np.ndarray) -> np.ndarray:
+        if kind == "XGBoost":
+            spw = float((1 - y_mods_train.mean()) / (y_mods_train.mean() + 1e-6))
+            mdl = XGBClassifier(
+                n_estimators=300, max_depth=4, learning_rate=0.05,
+                scale_pos_weight=spw, subsample=0.8, colsample_bytree=0.8,
+                random_state=cfg.seed, eval_metric="logloss", verbosity=0,
+            )
+        else:
+            mdl = LogisticRegression(class_weight="balanced", max_iter=2000, C=0.1,
+                                     solver="lbfgs", random_state=cfg.seed)
+        mdl.fit(Xtr, y_mods_train)
+        return mdl.predict_proba(Xte)[:, 1]
+
+    learners = (["XGBoost"] if HAS_XGB else []) + ["Logistic_Regression"]
+    for kind in learners:
+        p_with = _fit_predict(kind, flat_train_with, flat_test_with)
+        p_without = _fit_predict(kind, flat_train_without, flat_test_without)
+        for metric_name, fn in [("AUROC", roc_auc_score), ("AUPRC", average_precision_score)]:
+            d, lo, hi, p = paired_bootstrap_delta(y_mods_test, p_with, p_without, fn, 2000, cfg.seed)
+            rows.append({
+                "Learner": kind, "Task": "MODS", "Metric": metric_name,
+                "with_DBN": round(fn(y_mods_test, p_with), 4),
+                "without_DBN": round(fn(y_mods_test, p_without), 4),
+                **_fmt_delta(d, lo, hi, p),
+            })
+    df = pd.DataFrame(rows)
+    logger.info(f"\nModel-agnostic DBN ablation (MODS, test set):\n{df.to_string()}")
+    return df
 
 
 # =============================================================================
 # 12. MAIN PIPELINE ORCHESTRATOR
 # =============================================================================
-def main():
+def parse_args(argv: Optional[List[str]] = None):
+    import argparse
+    ap = argparse.ArgumentParser(description="Hybrid DBN-Transformer MODS pipeline")
+    ap.add_argument("--obs-hours", type=int, default=24, choices=[24, 48],
+                    help="Predictor window length. Outcome = ICU days after it, up to day 7. "
+                         "24 -> outcome days 2-7 (primary); 48 -> outcome days 3-7 (sensitivity).")
+    ap.add_argument("--output-dir", default=None,
+                    help="Default: outputs/pipeline_obs<obs-hours>h")
+    ap.add_argument("--download", action="store_true",
+                    help="Download any missing MIMIC-IV tables from BigQuery into the cache first "
+                         "(needs GCP_PROJECT or --gcp-project and PhysioNet-linked credentials).")
+    ap.add_argument("--gcp-project", default=None)
+    ap.add_argument("--cache-dir", default=None,
+                    help="Parquet cache directory (default: <repo>/data/cache)")
+    ap.add_argument("--skip-interpretability", action="store_true",
+                    help="Skip SHAP / integrated gradients / attention (slow on CPU).")
+    ap.add_argument("--skip-ablation", action="store_true")
+    return ap.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None):
     """Execute the full hybrid DBN-Transformer pipeline."""
+    args = parse_args(argv)
+    cfg = PipelineConfig(obs_hours=args.obs_hours)
+    cache_dir = args.cache_dir or os.getenv("MIMIC_CACHE_DIR")
+    if cache_dir:
+        cfg.cache_dir = cache_dir
+        os.environ["MIMIC_CACHE_DIR"] = cache_dir  # data/loader.py writes here
+
+    if args.download:
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from data.loader import load_mimic_tables
+        load_mimic_tables(args.gcp_project)
+
     # ---- Initialisation ----
-    output_root = Path("outputs/pipeline")
+    output_root = Path(args.output_dir or f"outputs/pipeline_obs{cfg.obs_hours}h")
     output_root.mkdir(parents=True, exist_ok=True)
 
     # Create subdirectories
@@ -3570,8 +3782,13 @@ def main():
     logger.info("  MODS & 28-Day Mortality Prediction in Trauma Patients")
     logger.info("=" * 70)
 
-    cfg = PipelineConfig()
     logger.info(f"Configuration: {cfg}")
+    first_day, last_day = cfg.outcome_days
+    logger.info(
+        f"Prediction design: predictors [0, {cfg.obs_hours}h) | "
+        f"outcome ICU days {first_day}-{last_day} "
+        f"[{cfg.obs_hours}h, {cfg.outcome_end_hours}h) | no overlap"
+    )
 
     # Set random seeds for reproducibility
     np.random.seed(cfg.seed)
@@ -3586,8 +3803,14 @@ def main():
 
     # ---- 2. Feature Engineering ----
     fe = FeatureEngineer(cfg, logger)
+    # Predictor events: [0, obs_hours) only. These are the ONLY events that
+    # reach features, static summaries, severity baselines and the DBN.
     events = fe.build_events(tables, cohort)
-    cohort = fe.compute_mods(events, cohort)
+    assert events["hours_in"].max() < cfg.obs_hours
+    # Label events: [0, outcome_end_hours). Used ONLY to define the outcome.
+    label_events = fe.build_events(tables, cohort, max_hours=cfg.outcome_end_hours)
+    cohort = fe.compute_mods(label_events, cohort)
+    del label_events
     interventions = fe.build_interventions(tables, cohort)
     static_ext = fe.build_extended_static(tables, cohort, events=events)
     severity_df = fe.compute_severity_baselines(events, cohort)
@@ -3698,21 +3921,7 @@ def main():
     ds_sv = MODSDataset(Xt_sv, X_dbn_sv, Xs_sv, y_mods_sv, y_mort_sv)
     ds_test = MODSDataset(Xt_test, X_dbn_test, Xs_test, y_mods_test, y_mort_test)
 
-    # Weighted sampler for training
-    n_pos = y_mods_train.sum()
-    n_neg = len(y_mods_train) - n_pos
-    sample_weights = np.where(
-        y_mods_train == 1,
-        1.0 / (n_pos + 1e-6),
-        1.0 / (n_neg + 1e-6),
-    )
-    sampler = WeightedRandomSampler(
-        torch.from_numpy(sample_weights).float(),
-        len(sample_weights),
-        replacement=True,
-    )
-
-    dl_train = DataLoader(ds_train, batch_size=cfg.batch_size, sampler=sampler, num_workers=0)
+    dl_train = make_weighted_train_loader(ds_train, y_mods_train, cfg)
     dl_sv = DataLoader(ds_sv, batch_size=64, shuffle=False, num_workers=0)
     dl_test = DataLoader(ds_test, batch_size=64, shuffle=False, num_workers=0)
 
@@ -3721,7 +3930,7 @@ def main():
         model_kwargs, dl_train, dl_sv, cfg, logger,
         n_members=cfg.n_ensemble_main,
         use_multi_task=True,
-        base_seed=100,
+        base_seed=cfg.ensemble_base_seed,
     )
 
     # ---- 8. Final Evaluation on Held-Out Test Set ----
@@ -3738,6 +3947,24 @@ def main():
     single_results, _, _ = evaluate_model(
         ensemble_models[0], dl_test, cfg, logger, label="Hybrid_SingleSeed"
     )
+
+    # Paired comparison Hybrid vs XGBoost on the same test patients
+    model_cmp_rows = []
+    for task, y_te, p_h, p_x in [
+        ("MODS", y_mods_test, p_hyb_mods, xgb_mods_pred),
+        ("Mort28d", y_mort_test, p_hyb_mort, xgb_mort_pred),
+    ]:
+        if p_x is None:
+            continue
+        for metric_name, fn in [("AUROC", roc_auc_score), ("AUPRC", average_precision_score)]:
+            d, lo, hi, p = paired_bootstrap_delta(y_te, p_h, p_x, fn, 2000, cfg.seed)
+            model_cmp_rows.append({
+                "Comparison": "Hybrid - XGBoost", "Task": task, "Metric": metric_name,
+                **_fmt_delta(d, lo, hi, p),
+            })
+    df_model_cmp = pd.DataFrame(model_cmp_rows)
+    df_model_cmp.to_csv(output_root / "paired_hybrid_vs_xgboost.csv", index=False)
+    logger.info(f"\nPaired Hybrid vs XGBoost (test set):\n{df_model_cmp.to_string()}")
 
     # ---- 9. Decision Curve Analysis ----
     p_lr_mods = lr_models["MODS"].predict_proba(flat_test)[:, 1]
@@ -3787,45 +4014,54 @@ def main():
     plot_decision_curves(dca_mods, fig_dir, "MODS")
     plot_decision_curves(dca_mort, fig_dir, "Mortality")
 
-    # Attention heatmaps
-    plot_attention_heatmaps(
-        ensemble_models, X_dbn_test, Xt_test, Xs_test,
-        y_mods_test, cfg, output_root, logger,
-    )
+    if not args.skip_interpretability:
+        # Attention heatmaps
+        plot_attention_heatmaps(
+            ensemble_models, X_dbn_test, Xt_test, Xs_test,
+            y_mods_test, cfg, output_root, logger,
+        )
 
-    # SHAP analysis (on first ensemble member)
-    run_shap_analysis(
-        ensemble_models[0],
-        X_dbn_train, Xt_train, Xs_train,
-        X_dbn_test, Xt_test, Xs_test,
-        cfg, phys_vars, output_root, logger,
-    )
+        # SHAP analysis (on first ensemble member)
+        run_shap_analysis(
+            ensemble_models[0],
+            X_dbn_train, Xt_train, Xs_train,
+            X_dbn_test, Xt_test, Xs_test,
+            cfg, phys_vars, output_root, logger,
+        )
 
-    # Integrated Gradients
-    run_integrated_gradients(
-        ensemble_models[0],
-        Xt_test, X_dbn_test, Xs_test,
-        y_mods_test, cfg, output_root, logger,
-    )
+        # Integrated Gradients
+        run_integrated_gradients(
+            ensemble_models[0],
+            Xt_test, X_dbn_test, Xs_test,
+            y_mods_test, cfg, output_root, logger,
+        )
 
-    # ---- 11. Ablation Study ----
-    logger.info("\nRunning ablation study...")
-    ablation_df = run_ablation_study(
-        Xt_train, X_dbn_train, Xs_train,
-        Xt_sv, X_dbn_sv, Xs_sv,
-        Xt_test, X_dbn_test, Xs_test,
-        y_mods_train, y_mort_train,
-        y_mods_sv, y_mort_sv,
-        y_mods_test, y_mort_test,
-        cfg, logger, output_root,
-    )
-
-    # ---- 12. Compile and Save Results ----
+    # ---- 11. Main results (saved before the ablation so they survive it) ----
     all_results_df = pd.DataFrame(
         [hybrid_results, single_results] + baseline_results + severity_results
     )
     all_results_df.to_csv(output_root / "final_results.csv", index=False)
     plot_results_summary_table(all_results_df, fig_dir)
+
+    # ---- 12. Ablation Study ----
+    if not args.skip_ablation:
+        logger.info("\nRunning ablation study...")
+        ablation_data = dict(
+            Xr_tr=Xt_train, Xd_tr=X_dbn_train, Xs_tr=Xs_train,
+            Xr_sv=Xt_sv, Xd_sv=X_dbn_sv, Xs_sv=Xs_sv,
+            Xr_te=Xt_test, Xd_te=X_dbn_test, Xs_te=Xs_test,
+            ym_tr=y_mods_train, yo_tr=y_mort_train,
+            ym_sv=y_mods_sv, yo_sv=y_mort_sv,
+            ym_te=y_mods_test, yo_te=y_mort_test,
+        )
+        run_ablation_study(ablation_data, cfg, logger, output_root, ensemble_models)
+
+        flat_train_nodbn = np.concatenate([Xt_train.reshape(len(Xt_train), -1), Xs_train], axis=1)
+        flat_test_nodbn = np.concatenate([Xt_test.reshape(len(Xt_test), -1), Xs_test], axis=1)
+        run_classical_dbn_ablation(
+            flat_train, flat_test, flat_train_nodbn, flat_test_nodbn,
+            y_mods_train, y_mods_test, cfg, logger,
+        ).to_csv(output_root / "ablation_classical_dbn.csv", index=False)
 
     # Save DCA data
     dca_mods.to_csv(output_root / "dca_mods.csv", index=False)
@@ -3858,7 +4094,15 @@ def main():
 
     with open(output_root / "cohort_summary.json", "w") as f:
         json.dump({
+            "predictor_window_hours": [0, cfg.obs_hours],
+            "outcome_icu_days": list(cfg.outcome_days),
+            "outcome_window_hours": [cfg.obs_hours, cfg.outcome_end_hours],
+            "min_icu_los_hours": cfg.min_icu_hours,
+            "mods_definition": ">=2 organ failures on the same ICU day (24-h block)",
+            "n_seeds_main_and_ablation": cfg.n_ensemble_main,
             "n_total_after_all_filters": int(len(cohort)),
+            "n_mods_test": int(c_test["mods_label"].sum()),
+            "n_deaths_test": int(c_test["mortality_28d"].sum()),
             "n_train": int(len(c_train)),
             "n_stopval": int(len(c_sv)),
             "n_test": int(len(c_test)),
